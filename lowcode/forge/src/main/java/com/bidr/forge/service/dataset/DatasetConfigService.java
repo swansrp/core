@@ -1,6 +1,11 @@
 package com.bidr.forge.service.dataset;
 
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.bidr.admin.dao.entity.SysPortal;
+import com.bidr.admin.dao.entity.SysPortalColumn;
+import com.bidr.admin.dao.repository.SysPortalColumnService;
+import com.bidr.admin.dao.repository.SysPortalService;
+import com.bidr.admin.service.PortalConfigService;
 import com.bidr.forge.dao.entity.SysDataset;
 import com.bidr.forge.dao.entity.SysDatasetColumn;
 import com.bidr.forge.dao.entity.SysDatasetSqlSnapshot;
@@ -9,13 +14,16 @@ import com.bidr.forge.dao.repository.SysDatasetColumnService;
 import com.bidr.forge.dao.repository.SysDatasetSqlSnapshotService;
 import com.bidr.forge.dao.repository.SysDatasetService;
 import com.bidr.forge.dao.repository.SysDatasetTableService;
+import com.bidr.forge.engine.PortalDataMode;
 import com.bidr.forge.utils.DatasetBaseFilterUtil;
 import com.bidr.forge.utils.DatasetColumnRemarkUtil;
+import com.bidr.forge.utils.DatasetPortalRemarkSyncUtil;
 import com.bidr.forge.utils.PortalDatasetSqlUtil;
 import com.bidr.forge.utils.SqlIdentifierUtil;
 import com.bidr.forge.vo.dataset.DatasetColumnReq;
 import com.bidr.forge.vo.dataset.DatasetConfigReq;
 import com.bidr.forge.vo.dataset.DatasetConfigRes;
+import com.bidr.forge.vo.dataset.DatasetPortalWritebackRes;
 import com.bidr.kernel.constant.err.ErrCodeSys;
 import com.bidr.kernel.utils.FuncUtil;
 import com.bidr.kernel.utils.ReflectionUtil;
@@ -48,6 +56,8 @@ public class DatasetConfigService {
     private final SysDatasetTableService sysDatasetTableService;
     private final SysDatasetColumnService sysDatasetColumnService;
     private final SysDatasetSqlSnapshotService sysDatasetSqlSnapshotService;
+    private final SysPortalService sysPortalService;
+    private final SysPortalColumnService sysPortalColumnService;
 
     /**
      * 解析SQL并生成配置（不保存）
@@ -172,18 +182,22 @@ public class DatasetConfigService {
      * 必须在 SQL 解析成功之后调用(解析失败抛异常时不会留下无效快照)。
      */
     private void saveSqlSnapshot(Long datasetId, DatasetConfigReq req) {
-        if (FuncUtil.isEmpty(datasetId) || FuncUtil.isEmpty(req.getSql())) {
+        saveSqlSnapshot(datasetId, req.getSql(), req.getDataSource(), req.getRemark());
+    }
+
+    private void saveSqlSnapshot(Long datasetId, String sql, String dataSource, String remark) {
+        if (FuncUtil.isEmpty(datasetId) || FuncUtil.isEmpty(sql)) {
             return;
         }
         SysDatasetSqlSnapshot latest = sysDatasetSqlSnapshotService.getLatest(datasetId);
-        if (latest != null && req.getSql().equals(latest.getSqlText())) {
+        if (latest != null && sql.equals(latest.getSqlText())) {
             return; // 与最新快照相同, 不重复留版本
         }
         SysDatasetSqlSnapshot snapshot = new SysDatasetSqlSnapshot();
         snapshot.setDatasetId(datasetId);
-        snapshot.setSqlText(req.getSql());
-        snapshot.setDataSource(req.getDataSource());
-        snapshot.setRemark(req.getRemark());
+        snapshot.setSqlText(sql);
+        snapshot.setDataSource(dataSource);
+        snapshot.setRemark(remark);
         sysDatasetSqlSnapshotService.insertSnapshot(snapshot);
         log.info("已留存Dataset SQL快照，datasetId={}", datasetId);
     }
@@ -547,6 +561,77 @@ public class DatasetConfigService {
         SysDataset dataset = sysDatasetService.selectById(datasetId);
         Validator.assertNotNull(dataset, ErrCodeSys.SYS_ERR_MSG, "数据集不存在，datasetId=" + datasetId);
         return dataset.getBaseFilter();
+    }
+
+    /**
+     * 把指定 Portal 的列中文名回写为 Dataset 列备注（SQL 行内注释的唯一来源）。
+     * <p>
+     * 只反写默认配置角色（roleId=0）下的 Portal；回写后立即重建带备注的 SQL 返回，
+     * 前端据此刷新编辑器。备注有变化时留一份 SQL 快照，误选 Portal 后可回滚。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public DatasetPortalWritebackRes writeBackPortalColumnNames(Long datasetId, String portalName) {
+        Validator.assertNotNull(datasetId, ErrCodeSys.SYS_ERR_MSG, "datasetId不能为空");
+        Validator.assertTrue(FuncUtil.isNotEmpty(portalName), ErrCodeSys.SYS_ERR_MSG, "portalName不能为空");
+
+        SysDataset dataset = sysDatasetService.selectById(datasetId);
+        Validator.assertNotNull(dataset, ErrCodeSys.SYS_ERR_MSG, "数据集不存在，datasetId=" + datasetId);
+
+        SysPortal portal = sysPortalService.getByName(portalName, PortalConfigService.DEFAULT_CONFIG_ROLE_ID);
+        Validator.assertNotNull(portal, ErrCodeSys.SYS_ERR_MSG, "Portal配置不存在：" + portalName);
+        Validator.assertTrue(PortalDataMode.DATASET.name().equals(portal.getDataMode()),
+                ErrCodeSys.SYS_ERR_MSG, "所选Portal不是Dataset类型：" + portalName);
+        Validator.assertTrue(String.valueOf(datasetId).equals(portal.getReferenceId()),
+                ErrCodeSys.SYS_ERR_MSG, "所选Portal不属于当前数据集：" + portalName);
+
+        List<SysPortalColumn> portalColumns = sysPortalColumnService.getPropertyListByPortalId(portal.getId(), portal.getRoleId());
+        Validator.assertTrue(FuncUtil.isNotEmpty(portalColumns),
+                ErrCodeSys.SYS_ERR_MSG, "Portal字段配置为空，请先在「Portal配置」页签刷新");
+
+        List<SysDatasetColumn> datasetColumns = sysDatasetColumnService.getByDatasetId(datasetId);
+        Validator.assertTrue(FuncUtil.isNotEmpty(datasetColumns),
+                ErrCodeSys.SYS_ERR_MSG, "Dataset字段配置为空，请先配置字段");
+
+        DatasetPortalRemarkSyncUtil.Result sync = DatasetPortalRemarkSyncUtil.resolve(portalColumns, datasetColumns);
+        if (!sync.getRemarkByColumnId().isEmpty()) {
+            List<SysDatasetColumn> updates = new ArrayList<>();
+            for (SysDatasetColumn column : datasetColumns) {
+                String newRemark = sync.getRemarkByColumnId().get(column.getId());
+                if (newRemark == null) {
+                    continue;
+                }
+                column.setRemark(newRemark);
+                SysDatasetColumn update = new SysDatasetColumn();
+                update.setId(column.getId());
+                update.setRemark(newRemark);
+                updates.add(update);
+            }
+            sysDatasetColumnService.updateBatchById(updates);
+        }
+
+        List<SysDatasetTable> tables = sysDatasetTableService.getByDatasetId(datasetId);
+        String sql = PortalDatasetSqlUtil.buildQuerySql(tables, datasetColumns, true);
+        String baseFilter = dataset.getBaseFilter();
+
+        if (!sync.getRemarkByColumnId().isEmpty()) {
+            String snapshotSql = FuncUtil.isNotEmpty(baseFilter) ? sql + "\nWHERE " + baseFilter : sql;
+            saveSqlSnapshot(datasetId, snapshotSql, dataset.getDataSource(), dataset.getRemark());
+        }
+
+        DatasetPortalWritebackRes res = new DatasetPortalWritebackRes();
+        res.setDatasetId(datasetId);
+        res.setPortalName(portal.getName());
+        res.setPortalDisplayName(portal.getDisplayName());
+        res.setUpdatedCount(sync.getUpdated());
+        res.setUnchangedCount(sync.getUnchanged());
+        res.setSkippedCount(sync.getSkipped());
+        res.setUnmatchedCount(sync.getUnmatched());
+        res.setSql(sql);
+        res.setBaseFilter(baseFilter);
+
+        log.info("Portal列名回写完成，datasetId={}, portal={}, updated={}, unchanged={}, skipped={}, unmatched={}",
+                datasetId, portalName, sync.getUpdated(), sync.getUnchanged(), sync.getSkipped(), sync.getUnmatched());
+        return res;
     }
 
     private boolean containsChinese(String s) {

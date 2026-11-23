@@ -7,6 +7,8 @@ import com.bidr.forge.service.dataset.DatasetConfigService;
 import com.bidr.forge.vo.dataset.DatasetColumnReq;
 import com.bidr.forge.vo.dataset.DatasetConfigReq;
 import com.bidr.forge.vo.dataset.DatasetConfigRes;
+import com.bidr.forge.vo.dataset.DatasetPortalWritebackReq;
+import com.bidr.forge.vo.dataset.DatasetPortalWritebackRes;
 import com.bidr.forge.vo.dataset.DatasetSqlRes;
 import com.bidr.kernel.config.response.Resp;
 import com.bidr.kernel.exception.ServiceException;
@@ -97,6 +99,12 @@ public class DatasetConfigController {
         res.setSql(datasetConfigService.buildDatasetSql(datasetId, includeRemarks));
         res.setBaseFilter(datasetConfigService.getBaseFilter(datasetId));
         return res;
+    }
+
+    @ApiOperation("把Dataset关联Portal的列中文名回写为SQL注释")
+    @PostMapping("/portal/writeback")
+    public DatasetPortalWritebackRes writeBackPortalColumnNames(@Validated @RequestBody DatasetPortalWritebackReq req) {
+        return datasetConfigService.writeBackPortalColumnNames(req.getDatasetId(), req.getPortalName());
     }
 
     // ==================== 列配置管理 ====================
