@@ -21,7 +21,7 @@ import org.neo4j.driver.types.Node;
 import org.neo4j.driver.types.Path;
 import org.neo4j.driver.types.Relationship;
 
-import javax.annotation.Resource;
+import org.springframework.beans.factory.annotation.Autowired;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,7 +35,6 @@ import java.util.Objects;
  * @since 2023/07/05 13:32
  */
 @Slf4j
-@Resource
 public abstract class BaseNeo4jRepo {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -44,7 +43,7 @@ public abstract class BaseNeo4jRepo {
         MAPPER.configure(JsonGenerator.Feature.QUOTE_FIELD_NAMES, false);
     }
 
-    @Resource
+    @Autowired(required = false)
     protected Driver driver;
 
     protected String getCreateNodeSql(Neo4jNode node) {

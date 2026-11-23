@@ -23,8 +23,8 @@
     <dependencies>
         <dependency>
             <groupId>org.neo4j.driver</groupId>
-            <artifactId>neo4j-java-driver-spring-boot-starter</artifactId>
-            <version>4.3.6.0</version>
+            <artifactId>neo4j-java-driver</artifactId>
+            <version>5.28.15</version>
         </dependency>
         <dependency>
             <groupId>io.github.swansrp</groupId>

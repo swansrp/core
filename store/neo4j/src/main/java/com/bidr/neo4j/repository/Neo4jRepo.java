@@ -543,7 +543,8 @@ public class Neo4jRepo extends BaseNeo4jRepo implements Neo4jCommonRepo, Neo4jIn
     public void createIndex(String label, String property) {
         Validator.assertNotBlank(label, ErrCodeSys.PA_DATA_NOT_EXIST, "标签");
         Validator.assertNotBlank(property, ErrCodeSys.PA_DATA_NOT_EXIST, "属性");
-        String sql = String.format("CREATE INDEX ON :`%s`(`%s`)", label, property);
+        String sql = String.format("CREATE INDEX idx_%s_%s IF NOT EXISTS FOR (n:`%s`) ON (n.`%s`)",
+                label.toLowerCase(), property.toLowerCase(), label, property);
         try {
             super.query(sql);
         } catch (ClientException e) {
@@ -555,7 +556,8 @@ public class Neo4jRepo extends BaseNeo4jRepo implements Neo4jCommonRepo, Neo4jIn
     public void dropIndex(String label, String property) {
         Validator.assertNotBlank(label, ErrCodeSys.PA_DATA_NOT_EXIST, "标签");
         Validator.assertNotBlank(property, ErrCodeSys.PA_DATA_NOT_EXIST, "属性");
-        String sql = String.format("DROP INDEX ON :`%s`(`%s`)", label, property);
+        String sql = String.format("DROP INDEX idx_%s_%s IF EXISTS",
+                label.toLowerCase(), property.toLowerCase());
         try {
             super.query(sql);
         } catch (ClientException e) {
