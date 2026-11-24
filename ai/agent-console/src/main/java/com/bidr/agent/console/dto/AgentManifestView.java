@@ -4,6 +4,7 @@ import com.bidr.agent.console.dao.entity.AgentManifest;
 import com.bidr.agent.console.manifest.AgentManifestSkillRef;
 import com.bidr.authorization.bind.annotation.BindUser;
 import com.bidr.llm.agent.conversation.AgentConversation;
+import com.bidr.llm.agent.session.AgentEvent;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.swagger.annotations.ApiModel;
@@ -87,6 +88,15 @@ public class AgentManifestView {
      */
     @ApiModelProperty(value = "对话正文（默认 null；按 include=conversation 展开才有值，原文过期亦 null）")
     private AgentConversation conversation;
+
+    /**
+     * 会话进程事件流（默认 null）：纯后台型 agent 不落历史对话行（conversationId 为空），
+     * 它的内容唯一正源是 core/llm 对每个会话无条件写入的事件流（run_start 带首轮 payload、
+     * llm_output、tool_call/tool_result、finish…）。按 {@code include=events} 展开时现读，
+     * 保留期外返回空列表，页面据此给"已过保留期"而不是"没有内容"
+     */
+    @ApiModelProperty(value = "会话进程事件流（默认 null；按 include=events 展开才有值，空列表＝已过保留期或未留存）")
+    private List<AgentEvent> sessionEvents;
 
     @ApiModelProperty(value = "业务标注（featureId/spaceId 等）")
     private Map<String, String> extras = new LinkedHashMap<>();

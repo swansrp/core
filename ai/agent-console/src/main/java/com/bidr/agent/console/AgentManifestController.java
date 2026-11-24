@@ -9,6 +9,8 @@ import com.bidr.kernel.utils.BeanUtil;
 import com.bidr.llm.agent.OperatorResolver;
 import com.bidr.llm.agent.conversation.AgentConversation;
 import com.bidr.llm.agent.conversation.AgentConversationService;
+import com.bidr.llm.agent.session.AgentEvent;
+import com.bidr.llm.agent.session.AgentSessionService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -17,14 +19,17 @@ import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
 /**
  * Title: AgentManifestController
  * Description: 会话装配单端点（<b>只读，M14 棒 2 无写口</b>）——按会话查"当时手里有什么"：
- * 工具名清单、模型档、注入的技能与版本、提示词段，以及棒 2 增量加的两件重载荷：
- * 提示词全文（{@code include=prompt}）与对话正文（{@code include=conversation}）。
+ * 工具名清单、模型档、注入的技能与版本、提示词段，以及棒 2 增量加的重载荷：
+ * 提示词全文（{@code include=prompt}）、对话正文（{@code include=conversation}）与会话进程
+ * 事件流（{@code include=events}）——纯后台型 agent 没有历史对话行（业务代码零声明），
+ * 它的内容正源就是事件流，读口必须能落到那一层。
  * <p>
  * 装配与鉴权口径同 {@link AgentCapabilityController}（/web/api 拦截链，框架平台表不参与空间隔离，
  * 诊断面跨空间可读）。两件重载荷<b>默认不下发</b>，显式展开须过身份闸：只有该会话的发起人本人
@@ -46,21 +51,25 @@ public class AgentManifestController {
     private static final int DEFAULT_LIMIT = 20;
     private static final int MAX_LIMIT = 100;
 
-    /** include 取值（逗号分隔可同要两件） */
+    /** include 取值（逗号分隔可同要多件） */
     private static final String INCLUDE_PROMPT = "prompt";
     private static final String INCLUDE_CONVERSATION = "conversation";
+    private static final String INCLUDE_EVENTS = "events";
 
     private final AgentManifestService repo;
 
     /** 通用历史对话层（对话正文按 conversationId 现读；未接入 Redis 时为 null＝只报定位不报正文） */
     private final ObjectProvider<AgentConversationService> conversationProvider;
 
+    /** 会话事件流（纯后台型 agent 的内容正源；按 include=events 现读，装配缺席＝空列表） */
+    private final ObjectProvider<AgentSessionService> sessionServiceProvider;
+
     /** 当前访问人（同 llm 侧对话端点的 SPI 口径，无实现回落 null＝只有管理员能展开） */
     private final ObjectProvider<OperatorResolver> operatorResolver;
 
     /**
      * 按会话查装配单（没有这场的记录返回空响应体：棒 2 之前发起的历史会话本就没有快照）。
-     * {@code include} 为空＝只回清单类字段；带 prompt／conversation 时先过身份闸再取原文
+     * {@code include} 为空＝只回清单类字段；带 prompt／conversation／events 时先过身份闸再取原文
      */
     @GetMapping("/{sessionId}")
     public AgentManifestView bySession(@PathVariable("sessionId") String sessionId,
@@ -78,6 +87,9 @@ public class AgentManifestController {
         }
         if (wanted.contains(INCLUDE_CONVERSATION)) {
             view.setConversation(loadConversation(row.getConversationId()));
+        }
+        if (wanted.contains(INCLUDE_EVENTS)) {
+            view.setSessionEvents(loadSessionEvents(row.getSessionId()));
         }
         return view;
     }
@@ -132,6 +144,34 @@ public class AgentManifestController {
         }
         AgentConversationService service = conversationProvider.getIfAvailable();
         return service == null ? null : service.getConversation(conversationId);
+    }
+
+    /**
+     * 会话进程现读事件流：纯后台型 agent 不落历史对话行（业务零声明），内容是 core/llm 对
+     * 每个会话无条件写入的事件流——run_start（含首轮 payload/instruction）/guidance/
+     * llm_output/tool_call/tool_result/finish…。保留期外 {@code requireState} 抛"会话不存在或
+     * 已过期"是正常形态，按空列表返回，由页面给"已过保留期"而不是"没有内容"；
+     * 事件流读取失败同样不编造，绝不让诊断读口反过来影响会话本身
+     */
+    private List<AgentEvent> loadSessionEvents(String sessionId) {
+        AgentSessionService service;
+        try {
+            service = sessionServiceProvider.getIfAvailable();
+        } catch (Exception e) {
+            log.warn("装配单读会话事件流取服务失败（按未装配处理）: error={}", e.getMessage());
+            return Collections.emptyList();
+        }
+        if (service == null) {
+            return Collections.emptyList();
+        }
+        try {
+            List<AgentEvent> events = service.events(sessionId, 0);
+            return events == null ? Collections.emptyList() : events;
+        } catch (Exception e) {
+            log.debug("装配单读会话事件流未取到（多半已过保留期）: session={}, reason={}",
+                    sessionId, e.getMessage());
+            return Collections.emptyList();
+        }
     }
 
     private boolean isAdmin() {
