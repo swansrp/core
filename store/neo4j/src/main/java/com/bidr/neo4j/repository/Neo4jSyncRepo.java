@@ -3,13 +3,17 @@ package com.bidr.neo4j.repository;
 import com.bidr.neo4j.repository.inf.Neo4jSyncRepoInf;
 import lombok.extern.slf4j.Slf4j;
 import org.neo4j.driver.Driver;
+import org.neo4j.driver.Result;
 import org.neo4j.driver.Session;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 @Slf4j
 @Service
@@ -17,6 +21,8 @@ public class Neo4jSyncRepo implements Neo4jSyncRepoInf {
 
     private static final int WRITE_CHUNK_SIZE = 2000;
     private static final int DELETE_CHUNK_SIZE = 5000;
+    /** 属性名/PROPERTY 键的合法标识符形态（区分键校验用，阻断 Cypher 注入面） */
+    private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
     @Autowired(required = false)
     protected Driver driver;
@@ -116,6 +122,68 @@ public class Neo4jSyncRepo implements Neo4jSyncRepoInf {
     public long deleteNodesWherePropertyEquals(String property, Object value) {
         return deleteLoop("MATCH (n) WHERE n.`" + property + "` = $value WITH n LIMIT "
                 + DELETE_CHUNK_SIZE + " DETACH DELETE n RETURN count(*) AS c", value);
+    }
+
+    @Override
+    public int mergeRelationshipsWithProps(String fromLabel, String fromKey, String toLabel, String toKey,
+                                           String relationType, List<Map<String, Object>> pairs,
+                                           Set<String> mergeKeys, Map<String, Object> setProperties) {
+        if (pairs == null || pairs.isEmpty()) {
+            return 0;
+        }
+        Set<String> keys = mergeKeys == null ? Set.of() : mergeKeys;
+        StringBuilder mergePattern = new StringBuilder();
+        for (String key : keys) {
+            // 区分键来自调用方常量，仍做标识符校验 + 反引号包裹，杜绝 Cypher 注入面
+            if (key == null || !IDENTIFIER.matcher(key).matches()) {
+                throw new IllegalArgumentException("非法的关系 MERGE 区分键：" + key);
+            }
+            if (mergePattern.length() > 0) {
+                mergePattern.append(", ");
+            }
+            mergePattern.append('`').append(key).append("`: row.`").append(key).append('`');
+        }
+        String pattern = mergePattern.length() == 0 ? "" : " {" + mergePattern + "}";
+        StringBuilder cypher = new StringBuilder("UNWIND $pairs AS row MATCH (a:`")
+                .append(fromLabel).append("` {`").append(fromKey).append("`: row.from}) MATCH (b:`")
+                .append(toLabel).append("` {`").append(toKey).append("`: row.to}) MERGE (a)-[r:`")
+                .append(relationType).append('`').append(pattern).append("]->(b)")
+                // 行级属性只在 row 带 props 时追加；固定属性恒随后覆盖（批次标记不被行数据顶掉）
+                .append(" SET r += coalesce(row.props, {}), r += $setProperties")
+                // count(DISTINCT r)：同批多行映射同一条边时按边去重，避免计数虚高致批次校验失真
+                .append(" RETURN count(DISTINCT r) AS matched");
+        int matched = 0;
+        try (Session session = driver.session()) {
+            for (int start = 0; start < pairs.size(); start += WRITE_CHUNK_SIZE) {
+                List<Map<String, Object>> chunk =
+                        pairs.subList(start, Math.min(start + WRITE_CHUNK_SIZE, pairs.size()));
+                Map<String, Object> params = new HashMap<>();
+                params.put("pairs", chunk);
+                params.put("setProperties", setProperties == null ? Map.of() : setProperties);
+                matched += session.run(cypher.toString(), params).single().get("matched").asInt();
+            }
+        }
+        return matched;
+    }
+
+    @Override
+    public long deleteRelationshipsWherePropertyNotEquals(String property, Object value) {
+        return deleteLoop("MATCH ()-[r]->() WHERE r.`" + property + "` IS NOT NULL AND r.`" + property
+                + "` <> $value WITH r LIMIT " + DELETE_CHUNK_SIZE
+                + " DELETE r RETURN count(*) AS c", value);
+    }
+
+    @Override
+    public List<Map<String, Object>> query(String cypher, Map<String, Object> params) {
+        Map<String, Object> safeParams = params == null ? Map.of() : params;
+        List<Map<String, Object>> out = new ArrayList<>();
+        try (Session session = driver.session()) {
+            Result result = session.run(cypher, safeParams);
+            while (result.hasNext()) {
+                out.add(result.next().asMap());
+            }
+        }
+        return out;
     }
 
     private long queryCount(String cypher, Object value) {
