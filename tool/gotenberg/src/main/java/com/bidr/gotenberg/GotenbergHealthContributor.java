@@ -55,7 +55,7 @@ public class GotenbergHealthContributor implements AgentHealthContributor {
         // 才不会「业务通、探活 timeout」误报（2026-11-14 mineru 代理镜像同款教训）
         GotenbergProperties.Proxy proxy = properties.getProxy();
         java.net.Proxy httpProxy = proxy != null && proxy.isEnable()
-                && !proxy.getHost().isBlank() && proxy.getPort() > 0
+                && proxy.getHost() != null && !proxy.getHost().trim().isEmpty() && proxy.getPort() > 0
                 ? new java.net.Proxy(java.net.Proxy.Type.HTTP,
                         new java.net.InetSocketAddress(proxy.getHost(), proxy.getPort()))
                 : null;

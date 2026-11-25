@@ -72,4 +72,11 @@ public class SysPortalPivotColumn {
     @TableField(value = "group_path")
     @ApiModelProperty(value = "父链路径JSON")
     private String groupPath;
+
+    /**
+     * 列级钻取目标表格编码(空=跟随整表 sys_portal_table.drill_table_code)
+     */
+    @TableField(value = "drill_table_code")
+    @ApiModelProperty(value = "列级钻取目标表格编码")
+    private String drillTableCode;
 }

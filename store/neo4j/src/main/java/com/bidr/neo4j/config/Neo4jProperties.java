@@ -16,9 +16,9 @@ public class Neo4jProperties {
     private Authentication authentication = new Authentication();
 
     public boolean configured() {
-        return uri != null && !uri.isBlank()
+        return uri != null && !uri.trim().isEmpty()
                 && authentication != null
-                && authentication.getPassword() != null && !authentication.getPassword().isBlank();
+                && authentication.getPassword() != null && !authentication.getPassword().trim().isEmpty();
     }
 
     @Data

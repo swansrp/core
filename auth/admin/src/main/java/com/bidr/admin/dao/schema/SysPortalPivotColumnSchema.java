@@ -26,5 +26,7 @@ public class SysPortalPivotColumnSchema extends BaseMybatisSchema<SysPortalPivot
 
         // 树形多层表头: 叶子列的父链路径(自外向内 label 数组 JSON), 仅 row 布局渲染消费
         setUpgradeDDL(1, "ALTER TABLE `sys_portal_pivot_column` ADD COLUMN `group_path` longtext NULL COMMENT '父链路径JSON(叶子列多层父表头, 自外向内, 仅row树形表头使用)' AFTER `condition`;");
+        // 列级钻取目标: 本列单元格优先跳该编码的透视报表(空=跟随整表 drill_table_code); 存编码保证导入导出跨环境可移植
+        setUpgradeDDL(2, "ALTER TABLE `sys_portal_pivot_column` ADD COLUMN `drill_table_code` VARCHAR(100) NULL DEFAULT NULL COMMENT '列级钻取目标表格编码(空=跟随整表)' AFTER `group_path`;");
     }
 }

@@ -9,6 +9,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -101,7 +102,7 @@ public class Neo4jSyncRepo implements Neo4jSyncRepoInf {
 
     @Override
     public long countNodes(String label, String property, Object value) {
-        String labelClause = label == null || label.isBlank() ? "" : ":`" + label + "`";
+        String labelClause = label == null || label.trim().isEmpty() ? "" : ":`" + label + "`";
         return queryCount("MATCH (n" + labelClause + ") WHERE n.`" + property
                 + "` = $value RETURN count(n) AS c", value);
     }
@@ -131,7 +132,7 @@ public class Neo4jSyncRepo implements Neo4jSyncRepoInf {
         if (pairs == null || pairs.isEmpty()) {
             return 0;
         }
-        Set<String> keys = mergeKeys == null ? Set.of() : mergeKeys;
+        Set<String> keys = mergeKeys == null ? Collections.emptySet() : mergeKeys;
         StringBuilder mergePattern = new StringBuilder();
         for (String key : keys) {
             // 区分键来自调用方常量，仍做标识符校验 + 反引号包裹，杜绝 Cypher 注入面
@@ -159,7 +160,7 @@ public class Neo4jSyncRepo implements Neo4jSyncRepoInf {
                         pairs.subList(start, Math.min(start + WRITE_CHUNK_SIZE, pairs.size()));
                 Map<String, Object> params = new HashMap<>();
                 params.put("pairs", chunk);
-                params.put("setProperties", setProperties == null ? Map.of() : setProperties);
+                params.put("setProperties", setProperties == null ? Collections.emptyMap() : setProperties);
                 matched += session.run(cypher.toString(), params).single().get("matched").asInt();
             }
         }
@@ -175,7 +176,7 @@ public class Neo4jSyncRepo implements Neo4jSyncRepoInf {
 
     @Override
     public List<Map<String, Object>> query(String cypher, Map<String, Object> params) {
-        Map<String, Object> safeParams = params == null ? Map.of() : params;
+        Map<String, Object> safeParams = params == null ? Collections.emptyMap() : params;
         List<Map<String, Object>> out = new ArrayList<>();
         try (Session session = driver.session()) {
             Result result = session.run(cypher, safeParams);
@@ -188,7 +189,7 @@ public class Neo4jSyncRepo implements Neo4jSyncRepoInf {
 
     private long queryCount(String cypher, Object value) {
         try (Session session = driver.session()) {
-            return session.run(cypher, Map.of("value", value)).single().get("c").asLong();
+            return session.run(cypher, Collections.singletonMap("value", value)).single().get("c").asLong();
         }
     }
 

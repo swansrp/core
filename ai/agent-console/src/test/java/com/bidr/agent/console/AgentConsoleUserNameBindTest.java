@@ -22,6 +22,7 @@ import com.bidr.kernel.mybatis.repository.BaseSqlRepo;
 import com.bidr.kernel.utils.BeanUtil;
 import com.bidr.llm.agent.OperatorResolver;
 import com.bidr.llm.agent.conversation.AgentConversationService;
+import com.bidr.llm.agent.session.AgentSessionService;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -103,8 +104,11 @@ class AgentConsoleUserNameBindTest {
     @SuppressWarnings("unchecked")
     private final ObjectProvider<OperatorResolver> operatorProvider = Mockito.mock(ObjectProvider.class);
 
+    @SuppressWarnings("unchecked")
+    private final ObjectProvider<AgentSessionService> sessionProvider = Mockito.mock(ObjectProvider.class);
+
     private final AgentManifestController controller =
-            new AgentManifestController(repo, conversationProvider, operatorProvider);
+            new AgentManifestController(repo, conversationProvider, sessionProvider, operatorProvider);
 
     private final AgentDefinitionAdminService adminService = Mockito.mock(AgentDefinitionAdminService.class);
 

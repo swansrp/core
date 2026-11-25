@@ -12,7 +12,6 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.util.Collections;
-import java.util.List;
 
 /**
  * Title: AcSubsystemSeederTest
@@ -43,7 +42,7 @@ public class AcSubsystemSeederTest {
 
     private ClientProperties props(ClientProperties.ClientItem item) {
         ClientProperties props = new ClientProperties();
-        props.setClients(item == null ? Collections.emptyList() : List.of(item));
+        props.setClients(item == null ? Collections.emptyList() : Collections.singletonList(item));
         return props;
     }
 
