@@ -1,9 +1,11 @@
 package com.bidr.insight.chatbi.service;
 
 import com.bidr.insight.chatbi.constant.param.ChatBiParam;
+import com.bidr.insight.smartquery.flow.SmartQueryDynamicAgentProvider;
 import com.bidr.llm.agent.conversation.AgentConversationRetentionProvider;
 import com.bidr.platform.service.cache.SysConfigCacheService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
 /**
@@ -16,6 +18,7 @@ import org.springframework.stereotype.Component;
  * @since 2026/8/22
  */
 @Slf4j
+@Order(0)
 @Component
 public class ChatBiConversationRetentionProvider implements AgentConversationRetentionProvider {
 
@@ -28,6 +31,19 @@ public class ChatBiConversationRetentionProvider implements AgentConversationRet
 
     public ChatBiConversationRetentionProvider(SysConfigCacheService sysConfigCacheService) {
         this.sysConfigCacheService = sysConfigCacheService;
+    }
+
+    /**
+     * 只认领问数族对话（2026-11-27 认领制路由，台账 InkHub #79）：问数落盘的 agentCode＝
+     * {@link ChatBiConversationService#AGENT_CODE}（flow:ask）与 smartquery:{code}。
+     * 🔴 不冒领 {@code flow:} 前缀——flow:{flowKey} 是全框架 flow 的通用命名空间；
+     * 其余 agentCode 让位业务仓实现（如 InkHub 全局窗口），避免问数参数被旁挂到别家对话。
+     */
+    @Override
+    public boolean appliesTo(String agentCode) {
+        return ChatBiConversationService.AGENT_CODE.equals(agentCode)
+                || (agentCode != null && agentCode.startsWith(
+                        SmartQueryDynamicAgentProvider.NAMESPACE + ":"));
     }
 
     @Override

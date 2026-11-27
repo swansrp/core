@@ -13,8 +13,8 @@ import java.util.*;
  * Title: AgentConversationService
  * Description: agent 通用历史对话 Redis 存储（自 ChatBiConversationService 上提，业务零绑定）——
  * 按访问人建 zset 索引（member=conversationId，score=最近活跃时间），整条对话 JSON 存独立 key，
- * 保留天数经 {@link AgentConversationRetentionProvider} SPI 注入（无实现回落 10 天），
- * 超期由 Redis TTL 自动清理，每次追加消息同步续期（滚动窗口）。
+ * 保留天数经 {@link AgentConversationRetentionProvider} SPI 按 agentCode 认领制注入
+ * （无认领/非法回落 10 天），超期由 Redis TTL 自动清理，每次追加消息同步续期（滚动窗口）。
  * <p>
  * 对话按统一注册中心 agentCode 归组：列表默认跨 agent 聚合（前端历史统一展示），
  * 可按 agentCode 过滤。业务恢复渲染负载走消息 {@link AgentConversationMessage#getExt()}，
@@ -286,7 +286,7 @@ public class AgentConversationService {
         }
         try {
             String json = objectMapper.writeValueAsString(conversation);
-            int ttlSeconds = retentionDays() * 24 * 3600;
+            int ttlSeconds = retentionDaysFor(conversation.getAgentCode()) * 24 * 3600;
             redis.set(KEY_DETAIL + conversation.getConversationId(), ttlSeconds, json);
             String indexKey = KEY_INDEX + conversation.getOperator();
             redis.zSetAdd(indexKey, conversation.getConversationId(), conversation.getUpdateTime());
@@ -297,20 +297,31 @@ public class AgentConversationService {
     }
 
     /**
-     * 保留天数实时读 SPI（无实现或非法配置回落默认值）
+     * 按对话归属 agentCode 解析保留天数（2026-11-27 认领制路由，台账 InkHub #79）：实现按 @Order
+     * 次序出列，第一个认领该 agentCode（{@link AgentConversationRetentionProvider#appliesTo}）
+     * 且给出合法天数的实现赢；认领者读参失败/非法让位下一个认领者，全部无果回落默认值。
+     * 🔴 不再走 getIfAvailable 的「至多一个实现」假设——inkhub 全局窗口实现与 insight 问数实现
+     * 并装时，getIfAvailable 抛 NoUniqueBeanDefinitionException 被 save 的 catch 吞掉＝
+     * 对话保存静默全灭（写作刚写的稿报「已超过保留期」即此病）。
      */
-    private int retentionDays() {
-        AgentConversationRetentionProvider provider = retentionProvider.getIfAvailable();
-        if (provider == null) {
-            return DEFAULT_RETENTION_DAYS;
+    private int retentionDaysFor(String agentCode) {
+        List<AgentConversationRetentionProvider> providers = retentionProvider.orderedStream()
+                .collect(java.util.stream.Collectors.toList());
+        for (AgentConversationRetentionProvider provider : providers) {
+            try {
+                if (!provider.appliesTo(agentCode)) {
+                    continue;
+                }
+                int days = provider.retentionDays();
+                if (days > 0) {
+                    return days;
+                }
+            } catch (Exception e) {
+                log.warn("读取对话保留天数失败（让位下一认领者）: provider={}, error={}",
+                        provider.getClass().getSimpleName(), e.getMessage());
+            }
         }
-        try {
-            int days = provider.retentionDays();
-            return days > 0 ? days : DEFAULT_RETENTION_DAYS;
-        } catch (Exception e) {
-            log.warn("读取对话保留天数失败，回落默认 {} 天", DEFAULT_RETENTION_DAYS);
-            return DEFAULT_RETENTION_DAYS;
-        }
+        return DEFAULT_RETENTION_DAYS;
     }
 
     private AgentConversationMessage message(String role, String content, String status, Map<String, Object> ext) {
