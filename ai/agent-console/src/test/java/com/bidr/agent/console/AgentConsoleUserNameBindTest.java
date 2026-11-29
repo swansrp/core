@@ -105,7 +105,8 @@ class AgentConsoleUserNameBindTest {
     private final ObjectProvider<OperatorResolver> operatorProvider = Mockito.mock(ObjectProvider.class);
 
     @SuppressWarnings("unchecked")
-    private final ObjectProvider<AgentSessionService> sessionProvider = Mockito.mock(ObjectProvider.class);
+    private final ObjectProvider<com.bidr.llm.agent.session.AgentSessionService> sessionProvider =
+            Mockito.mock(ObjectProvider.class);
 
     private final AgentManifestController controller =
             new AgentManifestController(repo, conversationProvider, sessionProvider, operatorProvider);
