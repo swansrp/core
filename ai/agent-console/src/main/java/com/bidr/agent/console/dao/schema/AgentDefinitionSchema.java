@@ -33,16 +33,17 @@ import org.springframework.stereotype.Service;
  *
  * <p>本表与 {@code sys_agent_manifest} 一样是框架平台表，<b>不参与空间行级隔离</b>。</p>
  *
- * <p>开关 {@code agent-console.selection.enabled}（<b>默认关</b>）：关掉即本 Bean 与
- * 定义读写 Bean、交集选择器都不存在，框架的工具面装配回到"发给模型的就是 feature 面"的形态。
- * 开着且表里零行＝同样零行为漂移（三态的第一态），所以这两件事是分离的：
+ * <p>开关 {@code agent-console.selection.enabled}（<b>默认开</b>，显式配 {@code false} 可退回）：
+ * 关掉即本 Bean 与定义读写 Bean、交集选择器都不存在，框架的工具面装配回到"发给模型的就是 feature 面"
+ * 的形态。开着且表里零行＝同样零行为漂移（三态的第一态），所以这两件事是分离的：
  * 开关决定机制在不在，数据决定收不收得动。</p>
  *
  * @author Sharp
  * @since 2026-10-13
  */
 @Service
-@ConditionalOnProperty(prefix = "agent-console.selection", name = "enabled", havingValue = "true")
+@ConditionalOnProperty(prefix = "agent-console.selection", name = "enabled", havingValue = "true",
+        matchIfMissing = true)
 public class AgentDefinitionSchema extends BaseMybatisSchema<AgentDefinition> {
 
     static {

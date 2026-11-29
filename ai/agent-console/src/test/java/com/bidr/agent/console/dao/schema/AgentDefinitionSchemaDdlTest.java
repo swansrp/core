@@ -25,8 +25,8 @@ import static org.junit.jupiter.api.Assertions.*;
  *    而坏 JSON 在读侧按"一个都不给"处理，等于把一次保存变成一场"这 agent 怎么没工具了"的悬案；
  * ③ {@code agent_key} 上有 UNIQUE（一行一个 agent，写腿靠它判存在）；
  * ④ 建表纪律：不写 CHARSET/COLLATE/ENGINE，不参与空间隔离（没有 space_id）；
- * ⑤ 🔴 开关默认关：机制三件套（建表、交集选择器）都挂 {@code agent-console.selection.enabled}
- *    且不得带 matchIfMissing——共享件默认行为不许改。
+ * ⑤ 🔴 开关默认开：机制三件套（建表、交集选择器、读写面）都挂 {@code agent-console.selection.enabled}
+ *    且必须带 matchIfMissing——零配置即可用（2026-11-24 拍板）；显式配 false 仍可整体退回改前形态。
  *
  * @author Sharp
  * @since 2026-10-13
@@ -106,14 +106,14 @@ class AgentDefinitionSchemaDdlTest {
     }
 
     @Test
-    @DisplayName("🔴 开关默认关：建表、交集选择器、读写服务与端点四件套都挂 selection.enabled 且无 matchIfMissing")
-    void selectionSwitchDefaultsToOff() {
-        assertSwitchDefaultsOff(AgentDefinitionSchema.class);
-        // 交集选择器是真正改运行期工具面的那一个：没配键的工程里它必须不存在，工具面回到 feature 面
-        assertSwitchDefaultsOff(AgentCapabilitySelector.class);
-        // 读写面与建表同生同死：表没建（开关关着）却开着端点，第一次调用就是一条 SQL 报错（同棒 5 用量统计口径）
-        assertSwitchDefaultsOff(AgentDefinitionAdminService.class);
-        assertSwitchDefaultsOff(AgentDefinitionAdminController.class);
+    @DisplayName("🔴 开关默认开：建表、交集选择器、读写服务与端点四件套都挂 selection.enabled 且带 matchIfMissing")
+    void selectionSwitchDefaultsToOn() {
+        assertSwitchDefaultsToOn(AgentDefinitionSchema.class);
+        // 交集选择器是真正改运行期工具面的那一个：零配置也在；表里零行/列未启用＝全放行，行为与改前一致
+        assertSwitchDefaultsToOn(AgentCapabilitySelector.class);
+        // 读写面与建表同生同死：表没建却开着端点，第一次调用就是一条 SQL 报错（同棒 5 用量统计口径）
+        assertSwitchDefaultsToOn(AgentDefinitionAdminService.class);
+        assertSwitchDefaultsToOn(AgentDefinitionAdminController.class);
     }
 
     /** 三态的第一态（NULL＝放行）由列默认保证：除主键与 agent_key 外不得有 NOT NULL 列 */
@@ -130,15 +130,15 @@ class AgentDefinitionSchemaDdlTest {
         }
     }
 
-    private static void assertSwitchDefaultsOff(Class<?> type) {
+    private static void assertSwitchDefaultsToOn(Class<?> type) {
         ConditionalOnProperty condition = type.getAnnotation(ConditionalOnProperty.class);
         assertNotNull(condition, type.getSimpleName() + " 须挂 agent-console.selection.enabled 开关");
         assertEquals("agent-console.selection", condition.prefix());
         assertEquals(1, condition.name().length);
         assertEquals("enabled", condition.name()[0]);
         assertEquals("true", condition.havingValue());
-        assertFalse(condition.matchIfMissing(),
-                type.getSimpleName() + " 不得默认开启：没配这个键的工程行为必须与改前一致");
+        assertTrue(condition.matchIfMissing(),
+                type.getSimpleName() + " 必须默认开启（零配置即可用）；显式配 false 才退回改前形态");
     }
 
     private static Set<String> columnsOf(String ddl) {

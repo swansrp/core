@@ -54,7 +54,8 @@ import java.util.*;
 @Slf4j
 @Service
 @RequiredArgsConstructor
-@ConditionalOnProperty(prefix = "agent-console.selection", name = "enabled", havingValue = "true")
+@ConditionalOnProperty(prefix = "agent-console.selection", name = "enabled", havingValue = "true",
+        matchIfMissing = true)
 public class AgentDefinitionAdminService {
 
     /** agent_key 列宽（varchar(64)）：超宽会被截成"看着对、查不到"的键，勾选静默失效 */

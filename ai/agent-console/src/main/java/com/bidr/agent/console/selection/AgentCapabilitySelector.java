@@ -44,7 +44,8 @@ import java.util.Set;
  */
 @Slf4j
 @Service
-@ConditionalOnProperty(prefix = "agent-console.selection", name = "enabled", havingValue = "true")
+@ConditionalOnProperty(prefix = "agent-console.selection", name = "enabled", havingValue = "true",
+        matchIfMissing = true)
 public class AgentCapabilitySelector implements AgentToolSurfaceFilter {
 
     private final AgentDefinitionService definitions;

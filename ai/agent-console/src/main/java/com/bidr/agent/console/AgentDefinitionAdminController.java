@@ -23,9 +23,10 @@ import java.util.List;
  * bean 取不到即拒绝），与 {@code SystemSkillAdminController} 同口径；拦截链仍走平台 {@code /web/api}
  * 的登录校验。拒绝走 {@link ServiceException}（非零码），不走 notice。</p>
  *
- * <p><b>开关挂 {@code agent-console.selection.enabled}（默认关）而不是 {@code agent-console.api.enabled}</b>：
- * 表、交集选择器、这张读写面三件套同生同死——表没建（开关关着）却开着端点，第一次调用就是一条 SQL 报错，
- * 那比"没有这个入口"更糟。与棒 5 的用量统计端点同一理由。</p>
+ * <p><b>开关挂 {@code agent-console.selection.enabled}（默认开，显式 false 可退回）而不是
+ * {@code agent-console.api.enabled}</b>：表、交集选择器、这张读写面三件套同生同死——表没建
+ * （开关关着）却开着端点，第一次调用就是一条 SQL 报错，那比"没有这个入口"更糟。
+ * 与棒 5 的用量统计端点同一理由。</p>
  *
  * <p><b>写口是 POST 而不是 PUT</b>：本仓（框架＋业务）现存控制器一律只用 GET/POST，
  * 前端 request 封装与拦截链也只按这两类配；这里不为一处语义引入第三种动词形态。</p>
@@ -38,7 +39,8 @@ import java.util.List;
 @RestController
 @RequestMapping("/web/api/agent/definition")
 @RequiredArgsConstructor
-@ConditionalOnProperty(prefix = "agent-console.selection", name = "enabled", havingValue = "true")
+@ConditionalOnProperty(prefix = "agent-console.selection", name = "enabled", havingValue = "true",
+        matchIfMissing = true)
 public class AgentDefinitionAdminController {
 
     private final AgentDefinitionAdminService adminService;
