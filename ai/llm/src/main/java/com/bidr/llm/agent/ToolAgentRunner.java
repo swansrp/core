@@ -786,10 +786,13 @@ public class ToolAgentRunner {
      *  导致协议报错；钉住工具（如 askUser）的消息对被驱逐前提取到头部永久保留（用户已确认口径
      *  不可遗忘）；被驱逐的非钉住消息确定性压缩为摘要归档（零 LLM 成本）插入头部，模型裁窗后
      *  仍知探索过什么。
-     *  <p>主干维度（棒1）：主干=System 之后、本轮 User 之前的对话段。条数窗口<b>不作用于主干</b>
-     *  （主干无工具消息，window 只管工具记忆）；token 预算<b>作用于主干</b>——body 段（本轮 User
-     *  之后）全装得下才继续反向累加主干（新→旧），超预算即最旧主干轮先出（保留 System＋本轮
+     *  <p>主干维度（棒1，组① P-2/P-5 收口）：主干=System 之后、本轮 User 之前的对话段。
+     *  条数窗口<b>不作用于主干</b>（主干无工具消息，window 只管工具记忆）；token 预算<b>作用于主干</b>
+     *  ——无论 body 段（本轮 User 之后）装不装得下，主干都按新→旧反向累加让位（P-2：body 自身
+     *  超预算时主干同样参与驱逐，不再无界逸出预算），超预算最旧主干轮先出（保留 System＋本轮
      *  User＋近段主干），被驱逐主干轮的 assistant 句照常入 digest 归档（「· 轮结论：」行）。
+     *  主干切点对齐轮首（P-5）：保留段整轮起整轮弃（回退对齐 UserMessage，不以孤立 AiMessage 开头），
+     *  且至少保最近一轮（UserMessage 起头的轮，预算再紧也整轮保留）。
      *  主干为空（trunkSize=0）时各段边界与改造前逐值相同 ⇒ 行为逐字节一致（I9）。
      *  <p>token 维度预算（L1 治理，I11 双约束取更严）：条数切点算法一行不改（I9 关闭态逐条等价），
      *  tokenBudget&gt;0 时另算反向累加切点，两者取更严（max：保留段须同时满足两上限）后仍统一走
@@ -831,7 +834,9 @@ public class ToolAgentRunner {
         // （I-T1 memoryWindow 不作用于主干）；条数未超时不能直接 return，还须判 token 分支（I11）
         int fromCount = messages.size() <= headEnd + window ? -1 : messages.size() - window;
         // 步骤 B：token 切点——body 段从尾部反向累加估算（含 specs 固定开销 + 固定头段），
-        // 超预算即止（I8 宁高不低）；body 全装下再继续反向累加主干（新→旧），最旧主干轮先出（棒1）
+        // 超预算即止（I8 宁高不低）；主干维度（棒1，组① P-2 收口）：body 装得下与 body 自身
+        // 超预算两条路径都执行主干新→旧反向累加——预算基数同源（fixed＋System＋本轮 User＋旧摘要槽），
+        // body 装得下的既有路径行为逐字节不变（I9 红线，budget-0 一致性测试守卫）
         int fromToken = -1;
         int trunkFrom = -1;
         if (tokenBudget > 0) {
@@ -854,10 +859,22 @@ public class ToolAgentRunner {
                     fromToken = messages.size() - 1;
                 }
             }
-            // body 全保留仍在预算内 → 主干参与切点（棒1）：新→旧反向累加，超预算最旧主干轮先出。
-            // body 自身触发驱逐（fromToken>headEnd）或条数触发时主干不动——最新的内容优先保留，
-            // 更旧的主干轮经下一轮 trim 继续让位（trunkSize 已收缩，切点定位不受影响）
-            if ((fromToken <= headEnd) && fromCount < 0 && userPos > sysEnd) {
+            // 主干累加（P-2 收口）：条数触发仍不作用（memoryWindow 只管工具记忆，I-T1 既有口径）；
+            // body 装得下（既有路径）与 body 自身超预算（旧实现主干完全逸出预算的病窗——内联附件
+            // 大提示词/巨型工具结果持续在场时主干永不收缩）都执行，主干新→旧让位
+            if (userPos > sysEnd && fromCount < 0) {
+                // 主干让位下限（P-2）：至少保最近一轮——最近 UserMessage 起头的轮整轮保留
+                int lastRoundStart = userPos - 1;
+                while (lastRoundStart > sysEnd
+                        && !(messages.get(lastRoundStart) instanceof UserMessage)) {
+                    lastRoundStart--;
+                }
+                if (!(messages.get(lastRoundStart) instanceof UserMessage)) {
+                    // 退化形态（P-12：主干无任何 UserMessage，如空 instruction 轮的纯答复堆叠，
+                    // 扫描落点不是轮首）⇒「至少保最近一轮」落空，兜底至少保最近一条，主干维度不失效。
+                    // 🔮 落点恰为 sysEnd 且是 UserMessage（主干仅剩最后一轮）＝合法轮首，不走兜底
+                    lastRoundStart = userPos - 1;
+                }
                 int j = userPos - 1;
                 while (j >= sysEnd) {
                     int est = ContextTokenEstimator.estimateMessage(messages.get(j));
@@ -868,6 +885,17 @@ public class ToolAgentRunner {
                     j--;
                 }
                 trunkFrom = j + 1;
+                if (trunkFrom > lastRoundStart) {
+                    // 切进最近一轮（含一条都装不下的整段驱逐形态）→ 回退轮首整轮保留（P-2 下限）
+                    trunkFrom = lastRoundStart;
+                } else {
+                    // 轮首对齐（P-5）：切点落在轮中（保留段将以孤立 AiMessage 开头＝无问之答）时
+                    // 回退到最近 UserMessage——保整轮弃整轮；回退＝多保，预算软超交步骤 D 观测
+                    while (trunkFrom > sysEnd
+                            && !(messages.get(trunkFrom) instanceof UserMessage)) {
+                        trunkFrom--;
+                    }
+                }
                 if (trunkFrom <= sysEnd) {
                     // 全部主干仍装得下 → 主干维度未触发
                     trunkFrom = -1;
@@ -905,6 +933,16 @@ public class ToolAgentRunner {
             evicted.addAll(messages.subList(headEnd, from));
         }
         List<ChatMessage> pinned = pinnedBefore(evicted, opt.getPinnedTools());
+        // 主干本轮让位的轮数（UserMessage 计数，P-2 软超归因取数口）——必须在重组前数，
+        // 重组后 messages 的 [sysEnd, trunkFrom) 已不是原主干段
+        int trunkRoundsEvicted = 0;
+        if (evictTrunk) {
+            for (int i = sysEnd; i < trunkFrom; i++) {
+                if (messages.get(i) instanceof UserMessage) {
+                    trunkRoundsEvicted++;
+                }
+            }
+        }
         // A10/I16：驱逐即归档——凡即将对模型不可见的工具结果原文一律进 run 缓冲，与摘要行内句柄（I15）
         // 同一批 id，杜绝"给了句柄却无处取数"的半开态；钉住对搬回窗内仍可见，不入本表
         archiveEvicted(evicted, pinned, stats);
@@ -933,11 +971,14 @@ public class ToolAgentRunner {
                     + " 条搬移头部保留），驱逐入摘要 " + (evictedCount - pinned.size()) + " 条"
                     + (evictTrunk ? "（含最旧主干 " + (trunkFrom - sysEnd) + " 条）" : ""));
         }
-        // 步骤 D：软超只观测不迭代——钉住对不可驱逐致保留段仍超预算时告警一次即止（防不可终止）
+        // 步骤 D：软超只观测不迭代——钉住对不可驱逐致保留段仍超预算时告警一次即止（防不可终止）；
+        // 归因补主干维度（P-2）：主干已让位 X 轮仍裁不尽时注明，排障不再只看钉住对
         if (tokenBudget > 0) {
             int estNow = ContextTokenEstimator.estimateMessages(messages) + fixedOverheadTokens;
             if (estNow > tokenBudget) {
-                log.warn("上下文 token 预算软超: 估算 {} > 预算 {}（钉住对不可驱逐所致）", estNow, tokenBudget);
+                log.warn("上下文 token 预算软超: 估算 {} > 预算 {}（钉住对不可驱逐所致{}）",
+                        estNow, tokenBudget,
+                        trunkRoundsEvicted > 0 ? "；主干已让位 " + trunkRoundsEvicted + " 轮" : "");
             }
         }
         // 主干驱逐后回传剩余条数：主干占 [sysEnd, userPos)，保留段 [trunkFrom, userPos)

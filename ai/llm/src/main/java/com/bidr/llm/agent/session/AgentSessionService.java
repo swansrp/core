@@ -1,6 +1,7 @@
 package com.bidr.llm.agent.session;
 
 import com.bidr.kernel.exception.ServiceException;
+import com.bidr.llm.agent.AbstractToolLoopAgent;
 import com.bidr.llm.agent.AgentLiveModels;
 import com.bidr.llm.agent.AutonomousAgentDefinition;
 import com.bidr.llm.agent.DetachPolicy;
@@ -334,9 +335,10 @@ public class AgentSessionService {
      *  而非凭空续跑），非空时作为用户补充指导注入下一轮上下文。
      *  <p>「建后未起跑」会话（startPaused）：本调用＝真正起跑——不落 guidance（首轮指令随 start
      *  payload 组装，guidance 注入会二次叠加），起 run 线程后正常执行。
-     *  <p>{@code payloadPatch}（2026-11-17）：仅对「建后未起跑」会话生效——素材会话在用户挑素材时
+     *  <p>{@code payloadPatch}（2026-11-17）：业务键仅对「建后未起跑」会话生效——素材会话在用户挑素材时
      *  就已创建（先上传＋预解析），当时指令/底稿还没落定，起跑前用补丁把最终业务参数合并进
-     *  start payload（键覆盖、null 值跳过），首轮提示词据此组装；普通暂停恢复忽略该参数（记 info）。
+     *  start payload（键覆盖、null 值跳过），首轮提示词据此组装；普通暂停恢复忽略业务键（记 info），
+     *  框架键 {@code modelName} 例外（普通恢复与 deferred 均放行，见 {@link #applyResumeModelOverride}）。
      *  合并后重算 subject，保证会话列表/历史里的业务维度与首轮参数一致。 */
     public void resume(String sessionId, String guidance, Map<String, Object> payloadPatch) {
         AgentSessionState state = requireState(sessionId);
@@ -359,6 +361,8 @@ public class AgentSessionService {
                     log.warn("会话作用对象重算失败（不阻断起跑）, sessionId={}, error={}",
                             sessionId, e.getMessage());
                 }
+                // 补丁携 modelName 时同样落模型覆盖控制键（P-1）：launch 前写键，首个 run 装配即生效
+                applyResumeModelOverride(deferred.state(), payloadPatch);
             }
             // run 线程尚未创建：此快照是唯一写者，直接落 RUNNING 后起跑
             deferred.state().setStatus(AgentSessionState.RUNNING);
@@ -373,7 +377,8 @@ public class AgentSessionService {
         }
         if (payloadPatch != null && !payloadPatch.isEmpty()) {
             applyResumeModelOverride(state, payloadPatch);
-            log.info("首轮 payload 补丁只对建后未起跑会话生效，普通恢复忽略: sessionId={}", sessionId);
+            log.info("首轮 payload 补丁的业务键只对建后未起跑会话生效，普通恢复忽略"
+                    + "（框架键 modelName 例外，走模型覆盖控制键）: sessionId={}", sessionId);
         }
         if (guidance == null || guidance.trim().isEmpty()) {
             guidance = "用户未补充新指导，按暂停前的既有计划与进度继续";
@@ -411,6 +416,9 @@ public class AgentSessionService {
         String previousError = state.getError();
         Map<String, Object> payload = mergePayload(state.getPayload(), payloadPatch);
         state.setPayload(payload);
+        // P-9：终态续跑同样刷新模型覆盖控制键——patch 携 modelName 时白名单通过即把控制键刷到
+        // 最新意图（否则既有 sticky 键会在装配期静默遮蔽本次切换；无 modelName 时早退零副作用）
+        applyResumeModelOverride(state, payloadPatch);
         state.setStatus(AgentSessionState.RUNNING);
         state.setEndedAt(null);
         state.setError(null);
@@ -436,13 +444,17 @@ public class AgentSessionService {
     }
 
     /**
-     * 普通恢复的框架键放行（2026-12 页面级模型切换）：payloadPatch 携非空白
-     * {@code modelName}（框架自有键，业务键名空间不受影响）且命中候选白名单
+     * 恢复链的框架键放行（2026-12 页面级模型切换；组① P-1 修复后为独立控制键路线）：
+     * patch 携非空白 {@code modelName}（框架自有键，业务键名空间不受影响）且命中候选白名单
      * （{@link AgentLiveModels} 同一把尺：清单 ∪ 当前生效模型；Provider 缺席/清单未配＝不过）——
-     * 仅该键覆盖进 {@code state.payload}（键覆盖＝sticky，随快照落库：本轮之后的执行装配与
-     * 终态续跑据此生效）并 saveState＋log.info；未命中仅 log.info（HTTP 线程不写事件流，
-     * 装配侧回落说明由 run 线程 {@code AgentLiveModels#forSession} 记）。其余补丁键维持
-     * 「普通恢复忽略」；deferred/resumeTerminal 两条通路零改动。
+     * 白名单通过即写会话级模型覆盖控制键（{@code store.saveModelOverride}）＋log.info。
+     * 🔴 不再 merge 进 {@code state.payload}、不再 saveState（HTTP 线程零 state 写）：旧路线会被
+     * run 线程持有的陈旧快照整份回写静默吞掉（RUNNING 中切换必丢），控制键与状态快照解耦后
+     * sticky 由 run 装配期读键保证（{@code AgentLiveModels#forSession} 取值优先级＝控制键＞payload 键）。
+     * 未命中仅 log.info（HTTP 线程不写事件流，装配侧回落说明由 run 线程记）。其余补丁键维持
+     * 「普通恢复忽略」；resumeTerminal 通路零改动（其 payload 合并里的 modelName 经装配期
+     * payload 键兜底优先级自然生效）。
+     * 供普通恢复与「建后未起跑」resume 两条链共用（deferred 起跑前写键，首个 run 即生效）。
      */
     private void applyResumeModelOverride(AgentSessionState state, Map<String, Object> payloadPatch) {
         String requested = AgentLiveModels.requestedModelName(payloadPatch);
@@ -458,10 +470,8 @@ public class AgentSessionService {
                     requested, sessionId);
             return;
         }
-        state.setPayload(mergePayload(state.getPayload(),
-                Collections.singletonMap(AgentLiveModels.PAYLOAD_KEY_MODEL_NAME, allowed)));
-        store.saveState(state);
-        log.info("恢复请求切换模型 {} 已合并进会话参数（此后执行与续跑生效）: sessionId={}", allowed, sessionId);
+        store.saveModelOverride(sessionId, allowed);
+        log.info("恢复请求切换模型 {} 已写入会话模型覆盖键（此后执行与续跑生效）: sessionId={}", allowed, sessionId);
     }
 
     /** 续跑说明（引擎首轮注入的用户消息）：只讲事实与要求，不暴露内部机制。
@@ -705,8 +715,11 @@ public class AgentSessionService {
         // 会话线程语义（棒1）：对话型 agent（threadContext 默认 true）每 run 起跑前读本 session
         // 全部事件归约为对话主干挂上下文——必须在发本 run 的 RUN_START 之前读，归约到的才严格是
         // 历史轮（含本 run 事件会把它自己的指令重复垫进上下文）。读失败只降级不垫主干，不阻断起跑。
-        // 任务型 agent（显式覆写 false）零改动：不读、不归约、不透传
-        if (definition.threadContext()) {
+        // 任务型 agent（显式覆写 false）零改动：不读、不归约、不透传。
+        // 读侧闸另要求模板基类（P-4，2026-12 组①）：AbstractToolLoopAgent 是主干的唯一透传方，
+        // 直实现 AutonomousAgentDefinition 的 agent 永不消费 ctx.getThreadTrunk()——
+        // 即便 threadContext() 保持缺省 true 也跳过读/归约（零开销，不逐仓补覆写）
+        if (definition.threadContext() && definition instanceof AbstractToolLoopAgent) {
             try {
                 ctx.setThreadTrunk(SessionThreadReducer.reduce(store.events(sessionId, 0)));
             } catch (Exception e) {
@@ -742,7 +755,6 @@ public class AgentSessionService {
             }
         } finally {
             heartbeat.cancel(false);
-            runThreads.remove(sessionId);
             // 清理须干净线程：停止中断留下的标志位会让 Redisson 同步等待立即抛 InterruptedException，
             // finally 外溢将导致终态状态/事件永不写入（前端只能等 180s 心跳超时兜底）；
             // 先清标志位（中断事实已由 catch 归类），清理本身再兜底防外溢
@@ -753,44 +765,55 @@ public class AgentSessionService {
                 log.warn("agent 会话控制键清理失败（TTL 到期自动失效）, sessionId={}, error={}", sessionId, e.getMessage());
             }
         }
-        state.setStatus(finalStatus);
-        state.setEndedAt(System.currentTimeMillis());
-        // 自动停止原因（断开即停等）替换默认中断文案，前端与留痕都能看到真实原因；
-        // FINISHED 竞态（停请下达但任务先跑完）不覆盖，照常完成
-        String autoReason = autoStopReasons.remove(state.getSessionId());
-        if (autoReason != null && !AgentSessionState.FINISHED.equals(finalStatus)) {
-            error = autoReason;
-        }
-        state.setError(error);
-        // 终态清空替换式 live（最后一帧流式文本不残留；思考全文留痕由业务侧轮末归档事件承载）
-        state.setLive(null);
-        state.setSummary(AgentSessionState.FINISHED.equals(finalStatus) ? ctx.takeSummary() : null);
-        finalizeStages(state, finalStatus, error);
-        finalizePlan(state, finalStatus);
-        store.saveState(state);
-        if (AgentSessionState.FINISHED.equals(finalStatus)) {
-            emitAndPublish(sessionId, AgentEvent.FINISH,
-                    state.getSummary() == null ? "会话完成" : state.getSummary());
-        } else if (AgentSessionState.FAILED.equals(finalStatus)) {
-            emitAndPublish(sessionId, AgentEvent.ERROR, error);
-        } else {
-            emitAndPublish(sessionId, AgentEvent.STOPPED,
-                    "会话已停止" + (error == null ? "" : "：" + error));
-            // 停止事实传达：补一条 GUIDANCE 事件，后续重开/回看时 LLM 与用户都能获知上一轮系用户主动停止，
-            // 避免新一轮会话误以为任务仍在延续（协议无停止命令，中断即停，此为事实层补齐）
-            emitAndPublish(sessionId, AgentEvent.GUIDANCE,
-                    "上一轮会话已被用户主动停止；若重新发起，不要假定上一轮任务仍在进行，按新的完整指令执行");
-        }
-        // 终态收口帧：done 之后关该会话全部 SSE 连接（前端回落轮询/重连）
-        if (streamHub != null) {
-            streamHub.publishDone(state);
-        }
+        // P-3（2026-12 组①）：防重闸（resumeTerminal 查 runThreads 在场即拒）覆盖整个终态尾段——
+        // runThreads.remove 从 finally 首段挪到下方 finally：终态快照落库对 HTTP 可见后、直到
+        // 终态事件补发＋对话落库（含 conversationId 回写 saveState）全部写完才放行新 run，
+        // 杜绝「旧线程尾段写与新 run 开局写竞态」（旧轮 STOPPED/GUIDANCE 事件误入新 run 记账窗、
+        // 陈旧实例整份回写回滚并发确认/续跑写入）。try/finally 保证尾段任何异常也最终放行闸，
+        // 不会留下「会话正在收口中」的永久拒答；status() 失联判定按 heartbeat/存活轻键，
+        // 不按 runThreads 存在性，不受本挪动影响
         try {
-            definition.onFinish(ctx, finalStatus, error);
-        } catch (Exception e) {
-            log.warn("agent 会话收口回调失败, agent={}, error={}", definition.agentKey(), e.getMessage());
+            state.setStatus(finalStatus);
+            state.setEndedAt(System.currentTimeMillis());
+            // 自动停止原因（断开即停等）替换默认中断文案，前端与留痕都能看到真实原因；
+            // FINISHED 竞态（停请下达但任务先跑完）不覆盖，照常完成
+            String autoReason = autoStopReasons.remove(state.getSessionId());
+            if (autoReason != null && !AgentSessionState.FINISHED.equals(finalStatus)) {
+                error = autoReason;
+            }
+            state.setError(error);
+            // 终态清空替换式 live（最后一帧流式文本不残留；思考全文留痕由业务侧轮末归档事件承载）
+            state.setLive(null);
+            state.setSummary(AgentSessionState.FINISHED.equals(finalStatus) ? ctx.takeSummary() : null);
+            finalizeStages(state, finalStatus, error);
+            finalizePlan(state, finalStatus);
+            store.saveState(state);
+            if (AgentSessionState.FINISHED.equals(finalStatus)) {
+                emitAndPublish(sessionId, AgentEvent.FINISH,
+                        state.getSummary() == null ? "会话完成" : state.getSummary());
+            } else if (AgentSessionState.FAILED.equals(finalStatus)) {
+                emitAndPublish(sessionId, AgentEvent.ERROR, error);
+            } else {
+                emitAndPublish(sessionId, AgentEvent.STOPPED,
+                        "会话已停止" + (error == null ? "" : "：" + error));
+                // 停止事实传达：补一条 GUIDANCE 事件，后续重开/回看时 LLM 与用户都能获知上一轮系用户主动停止，
+                // 避免新一轮会话误以为任务仍在延续（协议无停止命令，中断即停，此为事实层补齐）
+                emitAndPublish(sessionId, AgentEvent.GUIDANCE,
+                        "上一轮会话已被用户主动停止；若重新发起，不要假定上一轮任务仍在进行，按新的完整指令执行");
+            }
+            // 终态收口帧：done 之后关该会话全部 SSE 连接（前端回落轮询/重连）
+            if (streamHub != null) {
+                streamHub.publishDone(state);
+            }
+            try {
+                definition.onFinish(ctx, finalStatus, error);
+            } catch (Exception e) {
+                log.warn("agent 会话收口回调失败, agent={}, error={}", definition.agentKey(), e.getMessage());
+            }
+            appendSessionConversation(definition, state, payload);
+        } finally {
+            runThreads.remove(sessionId);
         }
-        appendSessionConversation(definition, state, payload);
     }
 
     /**

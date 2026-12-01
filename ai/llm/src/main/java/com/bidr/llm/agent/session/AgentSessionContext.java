@@ -131,6 +131,22 @@ public class AgentSessionContext {
     }
 
     /**
+     * 会话级模型覆盖只读口（sticky 模型切换，组① P-1 修复）：读模型覆盖控制键
+     * （{@code store.readModelOverride}），run 装配期由 {@code AgentLiveModels#forSession}
+     * 调用一次——取值优先级最高的一档（控制键 ＞ 启动 payload 框架键 ＞ 无覆盖）。
+     * 读失败按无覆盖处理返回 null（装配是增强面，不阻断起跑）
+     */
+    public String readModelOverride() {
+        try {
+            return store.readModelOverride(state.getSessionId());
+        } catch (Exception e) {
+            log.warn("会话模型覆盖键读取失败（按无覆盖处理）, sessionId={}, error={}",
+                    state.getSessionId(), e.getMessage());
+            return null;
+        }
+    }
+
+    /**
      * 会话宿主上下文快照（start 的请求线程经 {@link SessionContextContributor} 采集，随快照持久化）：
      * run 线程上的工具据此取本会话的项目/工号等归属信息。
      * <p>

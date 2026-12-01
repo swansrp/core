@@ -71,10 +71,17 @@ public final class SessionThreadReducer {
         ordered.sort(Comparator.comparingLong(AgentEvent::getSeq));
         boolean runHasUserSentence = false;
         LinkedList<String> pendingQuestions = new LinkedList<>();
+        long lastSeq = Long.MIN_VALUE;
         for (AgentEvent event : ordered) {
             if (event == null || event.getType() == null) {
                 continue;
             }
+            // 同 seq 去重（组① P-7 防御）：单写者契约下不发生，但假想的双写事故会双计入主干
+            // （同句重复垫上下文）——排序后同 seq 只取首条，后者跳过
+            if (event.getSeq() == lastSeq) {
+                continue;
+            }
+            lastSeq = event.getSeq();
             String type = event.getType();
             switch (type) {
                 case AgentEvent.RUN_START: {

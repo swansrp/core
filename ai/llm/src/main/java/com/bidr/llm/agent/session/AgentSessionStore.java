@@ -86,6 +86,19 @@ public interface AgentSessionStore {
     /** 是否已请求停止 */
     boolean isStopRequested(String sessionId);
 
+    /**
+     * 保存会话级模型覆盖（sticky 模型切换，2026-12 组① P-1 修复）：独立轻控制键——
+     * 与状态快照解耦，run 线程的任意整份 saveState 回写不再吞掉切换（旧路线是 merge 进
+     * {@code state.payload}，被 run 线程陈旧快照整份回写静默回滚）。
+     * 读侧优先级与白名单校验见 {@code AgentLiveModels#forSession}。
+     * 写空白值＝清除覆盖；实现负责 TTL 续期（随会话寿命同源过期，<b>不进</b>
+     * {@link #clearControls} 终态清理面——sticky 语义要求覆盖跨 run 存活到会话 TTL 终了）
+     */
+    void saveModelOverride(String sessionId, String modelName);
+
+    /** 读取会话级模型覆盖（无覆盖/已清除/读失败返回 null；返回值已 trim） */
+    String readModelOverride(String sessionId);
+
     /** 会话收口清理控制键（终态后调用，幂等） */
     void clearControls(String sessionId);
 }

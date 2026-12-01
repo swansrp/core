@@ -237,6 +237,23 @@ public class SessionThreadReducerTest {
         assertEquals("U:按季度", t.get(2));
     }
 
+    /** 组① P-7 防御：同 seq 重复事件（假想双写事故）只取首条，不双计入主干 */
+    @Test
+    public void 重复seq只取首条不双计() {
+        List<AgentEvent> events = new ArrayList<>();
+        events.add(runStart(1, "整理台账"));
+        events.add(event(2, AgentEvent.FINISH, "台账已生成"));
+        events.add(event(2, AgentEvent.FINISH, "台账已生成"));   // 同 seq 双写
+        events.add(runStart(3, "第二问"));
+        events.add(event(3, AgentEvent.LOG, "同 seq 的过程事件"));
+
+        List<String> t = texts(SessionThreadReducer.reduce(events));
+        assertEquals("同 seq 只取首条：finish 不双计", 3, t.size());
+        assertEquals("U:整理台账", t.get(0));
+        assertEquals("A:台账已生成", t.get(1));
+        assertEquals("U:第二问", t.get(2));
+    }
+
     @Test
     public void 完整会话主干形态() {
         // 对话型会话完整生命周期：指令 → 反问 → 作答 → 追加指导 → 结论

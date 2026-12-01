@@ -345,7 +345,7 @@ public class AgentSessionController {
      * <p>
      * 候选清单（2026-12 页面级模型切换）：{@code listModelNames(AGENT)} 非空时才附加
      * {@code "models"} 键（未配不带该键——前端兼容读 {@code .model} 不变），前端据此渲染
-     * 切换下拉；会话侧经 payload/resume 框架键 {@code modelName} 提交，白名单校验在装配点。
+     * 切换下拉；会话侧经模型覆盖控制键（主）／payload·resume 框架键 {@code modelName}（兼容面）提交，白名单校验在装配点。
      * </p>
      */
     @ApiTrace(log = false)

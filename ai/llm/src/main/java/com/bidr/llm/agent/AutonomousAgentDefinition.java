@@ -55,7 +55,10 @@ public interface AutonomousAgentDefinition {
      * 经 {@link SessionThreadReducer} 归约为对话主干（用户句＋模型答复＋askUser 问答对）垫入模型
      * 上下文——追问在同一 session 内连续，模型看得见之前的问答。对话型 agent 保持默认即得该语义；
      * <b>任务型 agent</b>（单指令产物的批处理形态，历史对话只会干扰本轮判断）灰度期显式覆写
-     * {@code false}＝现行为逐字节不变（会话层不读事件流、不归约、不透传主干）
+     * {@code false}＝现行为逐字节不变（会话层不读事件流、不归约、不透传主干）。
+     * ⚠️ 仅 {@link AbstractToolLoopAgent} 模板透传主干；直接实现本接口的 agent 本钩子不生效
+     * （会话层读侧闸按 {@code definition instanceof AbstractToolLoopAgent} 跳过读/归约，
+     * 2026-12 组① P-4：直实现者不消费主干，缺省 true 不再白付事件流读取）
      */
     default boolean threadContext() {
         return true;

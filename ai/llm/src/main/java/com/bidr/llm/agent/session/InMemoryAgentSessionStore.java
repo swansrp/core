@@ -27,6 +27,8 @@ public class InMemoryAgentSessionStore implements AgentSessionStore {
         boolean stopRequested;
         long lastViewAt;
         long lastRunAt;
+        /** 会话级模型覆盖（sticky 模型切换控制键；null=无覆盖；不进 clearControls——跨 run 存活） */
+        String modelOverride;
     }
 
     private final Map<String, SessionBox> sessions = new ConcurrentHashMap<>();
@@ -183,6 +185,18 @@ public class InMemoryAgentSessionStore implements AgentSessionStore {
     }
 
     @Override
+    public void saveModelOverride(String sessionId, String modelName) {
+        box(sessionId).modelOverride = modelName == null || modelName.trim().isEmpty()
+                ? null : modelName.trim();
+    }
+
+    @Override
+    public String readModelOverride(String sessionId) {
+        SessionBox box = sessions.get(sessionId);
+        return box == null ? null : box.modelOverride;
+    }
+
+    @Override
     public void clearControls(String sessionId) {
         SessionBox box = sessions.get(sessionId);
         if (box != null) {
@@ -191,8 +205,8 @@ public class InMemoryAgentSessionStore implements AgentSessionStore {
             box.answerJson = null;
             box.stopRequested = false;
             box.lastViewAt = 0;
-        }
             box.interjectText = null;
+        }
     }
 
     private SessionBox box(String sessionId) {

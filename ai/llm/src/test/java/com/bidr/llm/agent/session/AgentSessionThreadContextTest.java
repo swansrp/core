@@ -2,6 +2,7 @@ package com.bidr.llm.agent.session;
 
 import com.bidr.llm.agent.AbstractToolLoopAgent;
 import com.bidr.llm.agent.AgentLoopOptions;
+import com.bidr.llm.agent.AutonomousAgentDefinition;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
@@ -145,6 +146,42 @@ public class AgentSessionThreadContextTest {
         }
     }
 
+    /**
+     * 直实现桩定义（组① P-4 波及面）：不经 {@link AbstractToolLoopAgent}、直接实现接口，
+     * threadContext() 保持缺省 true 不覆写——直实现者永不消费 ctx.getThreadTrunk()，
+     * 会话层读侧闸应跳过读/归约（此前缺省 true 会白付每 run 一次全量事件流读＋归约）
+     */
+    static class DirectStubAgent implements AutonomousAgentDefinition {
+        final ChatModel model;
+
+        DirectStubAgent(ChatModel model) {
+            this.model = model;
+        }
+
+        @Override
+        public String agentKey() {
+            return "stub-direct";
+        }
+
+        @Override
+        public String displayName() {
+            return "直实现桩";
+        }
+
+        @Override
+        public String skillCode() {
+            return null;
+        }
+
+        @Override
+        public void start(AgentSessionContext ctx, Map<String, Object> payload) {
+            // 与真实直实现者（epc/InkHub 桥接型）同形态：直接驱动 runner，不感知主干概念
+            new com.bidr.llm.agent.ToolAgentRunner().run(model, "系统",
+                    String.valueOf(payload.get("instruction")),
+                    Collections.emptyList(), null, ctx.loopListener());
+        }
+    }
+
     private static Map<String, Object> payload() {
         Map<String, Object> payload = new HashMap<>();
         payload.put("instruction", INSTRUCTION);
@@ -238,6 +275,35 @@ public class AgentSessionThreadContextTest {
         assertTrue("第二轮消息不得含第一轮答复", !String.join("|", second).contains("答复1"));
         assertEquals("opt-out 生命周期事件流零读取（首轮基线）", 0, readsAfterRun1);
         assertEquals("opt-out 生命周期事件流零读取（两轮合计）", 0, store.eventsRead.get());
+    }
+
+    // ---------------- P-4 对照：直实现定义（缺省 true 不覆写）同样零读取 ----------------
+
+    /**
+     * 组① P-4：直实现 AutonomousAgentDefinition（不经模板基类）+ threadContext 缺省 true
+     * ⇒ 读侧闸按 {@code instanceof AbstractToolLoopAgent} 跳过——事件流零读取（与显式 opt-out 同开销面）
+     */
+    @Test
+    public void 直实现定义缺省threadContext不再白付事件流读取() throws Exception {
+        CountingStore store = new CountingStore();
+        CapturingModel model = new CapturingModel();
+        DirectStubAgent agent = new DirectStubAgent(model);
+        AgentSessionService service = new AgentSessionService(store,
+                Collections.singletonList(agent), Mockito.mock(ObjectProvider.class));
+
+        AgentSessionState state = service.start(agent.agentKey(), payload(), "alice");
+        waitStatus(store, state.getSessionId(), AgentSessionState.FINISHED);
+        assertEquals(1, model.calls.size());
+
+        service.resume(state.getSessionId(), null);
+        waitStatus(store, state.getSessionId(), AgentSessionState.FINISHED);
+
+        assertEquals(2, model.calls.size());
+        List<String> second = texts(model.calls.get(1));
+        assertTrue("直实现者不消费主干：第二轮不得含第一轮内容",
+                !String.join("|", second).contains("答复1"));
+        assertEquals("P-4：直实现定义即使 threadContext 缺省 true，生命周期事件流也零读取",
+                0, store.eventsRead.get());
     }
 
     private static List<String> texts(List<ChatMessage> messages) {

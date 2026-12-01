@@ -248,4 +248,45 @@ public class AgentLiveModelsTest {
         Assert.assertSame("白名单读取异常＝按未命中回落，不阻断", fallback, model);
         Mockito.verify(ctx).log(Mockito.contains("不在候选清单"));
     }
+
+    // ---------------- 组① P-1 修复：模型覆盖控制键优先级（控制键 > payload 框架键）
+
+    /** 控制键在位时压过 payload 框架键（sticky 主通道：resume 写键，payload 键只剩兼容面） */
+    @Test
+    public void 控制键覆盖压过payload框架键() {
+        givenFactoryBackedBy(whitelistProvider);
+        stubOverrideBuild();
+        Mockito.when(ctx.readModelOverride()).thenReturn("m-b");
+        Mockito.when(ctx.getPayload()).thenReturn(payloadWithModel("m-a"));
+
+        ChatModel model = AgentLiveModels.forSession(factory, ctx, () -> fallback);
+
+        Assert.assertSame(fallback, model);
+        Assert.assertEquals("取值优先级：控制键最高，payload 键在位也不改变选择", "m-b",
+                capturedOverrideProvider().getModelName("AGENT"));
+        Mockito.verify(ctx, Mockito.never()).log(Mockito.anyString());
+    }
+
+    /** 控制键旧值被候选清单摘除＝按未命中回落默认并记事件流（不回落到 payload 键——取值是单值非逐档尝试） */
+    @Test
+    public void 控制键值非法回落默认并记事件流() {
+        givenFactoryBackedBy(whitelistProvider);
+        stubPlainBuild();
+        Mockito.when(ctx.readModelOverride()).thenReturn("m-not-in-list");
+        Mockito.when(ctx.getPayload()).thenReturn(payloadWithModel("m-a"));
+
+        ChatModel model = AgentLiveModels.forSession(factory, ctx, () -> fallback);
+
+        Assert.assertSame("控制键值未命中白名单＝回落生效默认模型", fallback, model);
+        Mockito.verify(factory).build(Mockito.eq("AGENT"), Mockito.any(),
+                Mockito.any(), Mockito.isNull());
+        Mockito.verify(factory, Mockito.never()).build(Mockito.anyString(),
+                Mockito.any(ModelConfigProvider.class), Mockito.any(), Mockito.any(), Mockito.isNull());
+        ArgumentCaptor<String> logged = ArgumentCaptor.forClass(String.class);
+        Mockito.verify(ctx).log(logged.capture());
+        Assert.assertTrue("回落说明进事件流（含被摘除的控制键值与默认模型）: " + logged.getValue(),
+                logged.getValue().contains("m-not-in-list")
+                        && logged.getValue().contains("不在候选清单")
+                        && logged.getValue().contains("m-default"));
+    }
 }

@@ -228,15 +228,42 @@ public class RedisAgentSessionStoreTest {
         store.submitAnswer(SESSION, "{}");
         store.resume(SESSION, "guidance");
         store.requestStop(SESSION);
+        store.saveModelOverride(SESSION, "m-x");
 
         String[] followingKeys = {PREFIX + SESSION, EVENTS_KEY, PREFIX + SESSION + ":pause",
                 PREFIX + SESSION + ":view", PREFIX + SESSION + ":run",
-                PREFIX + SESSION + ":answer", PREFIX + SESSION + ":guidance"};
+                PREFIX + SESSION + ":answer", PREFIX + SESSION + ":guidance",
+                PREFIX + SESSION + ":model-override"};
         for (String key : followingKeys) {
             Assert.assertEquals("该键的寿命应现取参数值：" + key, 4321, ttlOf(writes, key));
         }
         Assert.assertEquals("🔴 停止键不吃会话寿命（固定短 TTL；否则一个残留的停止信号能活一整天，"
                 + "下次 run 开局即被判停）", 600, ttlOf(writes, PREFIX + SESSION + ":stop"));
+    }
+
+    /**
+     * 模型覆盖控制键（组① P-1）：独立轻键写读往返、trim 归一；写空白值＝清除；
+     * 🔴 有意不进 clearControls——sticky 语义要求覆盖跨 run（含终态续跑）存活到会话 TTL 终了
+     */
+    @Test
+    public void 模型覆盖键独立写读且空白清除且终态清理不清除() {
+        Map<String, String> backing = new ConcurrentHashMap<>();
+        RedisAgentSessionStore store = newStore(backing, new AtomicBoolean(false));
+
+        Assert.assertNull("无覆盖返回 null", store.readModelOverride(SESSION));
+        store.saveModelOverride(SESSION, " m-b ");
+        Assert.assertEquals("写读往返且 trim", "m-b", store.readModelOverride(SESSION));
+        Assert.assertTrue("独立键形态：{prefix}{id}:model-override",
+                backing.containsKey(PREFIX + SESSION + ":model-override"));
+
+        store.saveModelOverride(SESSION, "   ");
+        Assert.assertNull("写空白值＝清除覆盖", store.readModelOverride(SESSION));
+        Assert.assertFalse("清除后键应删除", backing.containsKey(PREFIX + SESSION + ":model-override"));
+
+        store.saveModelOverride(SESSION, "m-b");
+        store.clearControls(SESSION);
+        Assert.assertEquals("🔴 终态清理不清模型覆盖键（sticky 跨 run 存活，随会话 TTL 过期）",
+                "m-b", store.readModelOverride(SESSION));
     }
 
     /** 旧构造签名（int 常量）语义不变＝整个生命周期固定：升级 core 不会顶掉没接参数的项目 */

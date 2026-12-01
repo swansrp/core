@@ -22,7 +22,7 @@ llm:
   base-url:            # 【现场必配】OpenAI 兼容端点，通常含 /v1。[空]  🔁 sys_config: BASE_URL（同名格出厂留空＝yml 即正源；只有库里真填了值才顶掉这里）
   api-key:             # 【现场必配】密钥。参数页 API_KEY 出厂是占位符 sk-****（含 * 判未填）⇒ 这一行就是"地板"，不写则 live agent 链路报「大模型密钥未配置」。[空]  🔁 sys_config: API_KEY（库值优先）
   model-name:          # 【按需调整】默认模型名。[空]  🔁 sys_config: MODEL_NAME
-  models:              # 【按需调整】候选模型清单（页面级模型切换白名单；yml 数组或逗号分隔均可，如 [m1, m2] 或 m1,m2）；非空时第一项充当默认地板（model-name 与 sys_config MODEL_NAME 都空白时兜底）；出厂留空＝功能不启用（/model 不带 models 键、会话带 modelName 一律回落默认模型）。[空]  ✋
+  models:              # 【按需调整】候选模型清单（页面级模型切换白名单，白名单区分大小写：请求值与清单项精确比对；yml 数组或逗号分隔均可，如 [m1, m2] 或 m1,m2）；非空时第一项充当默认地板（model-name 与 sys_config MODEL_NAME 都空白时兜底）；出厂留空＝功能不启用（/model 不带 models 键、会话带 modelName 一律回落默认模型）。[空]  ✋
   timeout-seconds:     # 【出厂默认即可】普通调用超时（秒）。[120]  🔁 sys_config: TIMEOUT_SECONDS
 
   # Agent 长任务用途（core AgentLiveModels／LiveModelFactory 走这条超时口径；地址密钥仍用上面默认）

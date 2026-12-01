@@ -23,12 +23,19 @@ import java.util.function.Supplier;
  * 行分流判据＝{@link StreamingProgressChatModel#isLiveStatusLine}（与发射端同源）；
  * 工厂或框架 Provider 缺席时回落调用方同步模型，行为与未接线一致。
  * <p>
- * 页面级模型切换（2026-12）：会话 payload 携带框架键 {@code modelName}（{@link #PAYLOAD_KEY_MODEL_NAME}）
- * 且命中候选白名单（{@code provider.listModelNames(AGENT)} ∪ 当前生效模型）时，
+ * 页面级模型切换（2026-12）：会话请求的模型名命中候选白名单
+ * （{@code provider.listModelNames(AGENT)} ∪ 当前生效模型）时，
  * 经 {@link OverriddenModelConfigProvider} 包装走工厂 override 重载——本次会话用选定模型；
  * 未命中（清单未配/非法值/框架 Provider 缺席）照旧装配并在事件流记一行回落说明
  * （forSession 在 run 线程内执行，{@code ctx.log} 是事件流合法记录点）。业务 payload 键
  * 不受影响：{@code modelName} 是框架自有键，业务定义 {@code model(state,ctx,payload)} 钩子零改动。
+ * </p>
+ * <p>
+ * 请求值来源优先级（组① P-1 修复后）：会话<b>模型覆盖控制键</b>（{@code ctx.readModelOverride()}，
+ * resume/deferred 切换经 {@code store.saveModelOverride} 落键，与状态快照解耦、不被 run 线程
+ * 陈旧快照整份回写吞掉）＞ 启动 payload 框架键 {@code modelName}（兼容面：历史快照与
+ * resumeTerminal 全量合并通路）＞ 无覆盖。两档取值都过同一把白名单尺——控制键上的旧值被
+ * 候选清单摘除后同样按未命中回落并记事件流。
  * </p>
  *
  * @author Sharp
@@ -54,7 +61,12 @@ public final class AgentLiveModels {
         if (factory == null) {
             return noProviderFallback.get();
         }
-        String requested = requestedModelName(ctx.getPayload());
+        // 请求值取值优先级（P-1）：模型覆盖控制键 > 启动 payload 框架键 > 无覆盖；
+        // 取到的单一值再过同一把白名单尺（控制键旧值被清单摘除＝未命中回落，见下）
+        String requested = ctx.readModelOverride();
+        if (requested == null) {
+            requested = requestedModelName(ctx.getPayload());
+        }
         ModelConfigProvider provider = factory.getProvider();
         if (provider != null && requested != null) {
             String allowed = resolveWhitelisted(provider, requested);

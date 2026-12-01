@@ -194,31 +194,124 @@ public class ToolAgentRunnerThreadTrunkTest {
 
     @Test
     public void 主干驱逐后多轮trim段定位不漂移() {
-        // 预算与 runner 同源补算固定开销（echo specs + A9 自动注册的回捞工具 specs）：
-        // r1：头14+答二8+问二8+答一8=F+38≤F+44、+问一8=F+46>F+44 → 只驱逐最旧一轮 问一；
-        // r2（body 增 AI(含参数)8+RES6=F+28 起）：答二F+36、问二F+44 恰装下，答一让位驱逐——
+        // 预算与 runner 同源补算固定开销（echo specs + A9 自动注册的回捞工具 specs）。
+        // P-5 轮首对齐后驱逐粒度是整轮：r1（无 body）：答二F+22、问二F+30 装下、答一F+38>F+34 断
+        // → 切点在问二（轮首，恰对齐）→ 整轮驱逐 [问一,答一]；r2（body AI8+RES6 装得下，
+        // 但残余预算已不容任何主干消息）：至少保最近一轮 → 问二/答二整轮保留不再收缩——
         // trunkSize 跨轮收缩回写后段定位必须不漂移
         ScriptedModel model = new ScriptedModel(
                 Step.tool("call-1", "echo", "{\"text\":\"a\"}"),
                 Step.done("引用历史结论"));
         AgentLoopOptions opt = new AgentLoopOptions(10, 60);
-        opt.setContextTokenBudget(fixedTokens(true) + 44);
+        opt.setContextTokenBudget(fixedTokens(true) + 34);
         new ToolAgentRunner().run(model, "系统", "本轮任务",
                 Arrays.<Object>asList(new ToolAgentRunnerOffloadTest.EchoTool()), null, opt, null,
                 trunk());
         assertEquals(2, model.views.size());
-        // 第一轮：问一被驱逐，答一/问二/答二保留
+        // 第一轮：最旧一轮（问一＋答一）整轮驱逐，近段一轮完整保留
         List<String> first = signatures(model.views.get(0).messages);
-        assertTrue("第一轮近段主干保留", first.containsAll(Arrays.asList("A:历史答一", "U:历史问二", "A:历史答二")));
-        assertTrue("第一轮本轮 User 在位", first.contains("U:本轮任务"));
-        assertTrue("第一轮已驱逐最旧一轮", !first.contains("U:历史问一"));
-        // 第二轮：答一也被驱逐（跨轮逐步收缩，digest 归档），问二/答二仍在、本轮 User 仍在（哨兵已校验配对）
+        assertEquals("第一轮保留段=System+近段整轮+本轮 User+digest（不以孤立 AiMessage 开头）",
+                Arrays.asList("S:系统", "U:历史问二", "A:历史答二", "U:本轮任务", "DIGEST"), first);
+        assertTrue("被驱逐整轮的 assistant 句入 digest 归档",
+                digestOf(model.views.get(0).messages).contains("轮结论：历史答一"));
+        // 第二轮：至少保最近一轮（残余预算已不足，不再收缩）；本轮 User 仍在（哨兵已校验配对）
         List<String> second = signatures(model.views.get(1).messages);
         assertTrue("第二轮近段主干仍在", second.containsAll(Arrays.asList("U:历史问二", "A:历史答二")));
         assertTrue("第二轮本轮 User 仍在", second.contains("U:本轮任务"));
         assertEquals("主干定位在 User 前一条", "A:历史答二",
                 second.get(second.indexOf("U:本轮任务") - 1));
-        assertTrue("答一跨轮逐步驱逐入摘要", digestOf(model.views.get(1).messages).contains("轮结论：历史答一"));
+        assertTrue("答一跨轮保持归档", digestOf(model.views.get(1).messages).contains("轮结论：历史答一"));
+    }
+
+    /**
+     * P-5（组①）：自然切点落在 U/A 之间（保留段将以孤立 AiMessage 开头＝无问之答）时，
+     * 回退对齐到最近 UserMessage——保整轮弃整轮。三轮主干＋预算 F+40：新→旧累加 答三F+22、
+     * 问三F+30、答二F+38 装下、问二F+46 断 → 自然切点保留段以「答二」开头；对齐后回退到问二，
+     * 整轮弃 [问一,答一]
+     */
+    @Test
+    public void 切点落在轮中时对齐到轮首保整轮弃整轮() {
+        List<ChatMessage> threeRounds = Arrays.<ChatMessage>asList(
+                UserMessage.from("历史问一"), AiMessage.from("历史答一"),
+                UserMessage.from("历史问二"), AiMessage.from("历史答二"),
+                UserMessage.from("历史问三"), AiMessage.from("历史答三"));
+        int f = fixedTokens(false);
+        ScriptedModel model = new ScriptedModel(Step.done("结论"));
+        AgentLoopOptions opt = new AgentLoopOptions();
+        opt.setContextTokenBudget(f + 40);
+        new ToolAgentRunner().run(model, "系统", "本轮任务",
+                new ArrayList<Object>(), null, opt, null, threeRounds);
+        List<String> sig = signatures(model.views.get(0).messages);
+        assertEquals("保留段以轮首开头（不对齐时将是孤立的 A:历史答二 开头）",
+                Arrays.asList("S:系统", "U:历史问二", "A:历史答二", "U:历史问三", "A:历史答三",
+                        "U:本轮任务", "DIGEST"), sig);
+        assertTrue("被对齐整轮弃出的最旧轮入 digest",
+                digestOf(model.views.get(0).messages).contains("轮结论：历史答一"));
+    }
+
+    /**
+     * P-2（组①）：body 段自身超预算（巨型工具结果持续在场）时主干同样参与驱逐——旧实现主干
+     * 完全逸出预算（越跑越胖永不收缩）。三轮主干＋bigReport 大结果＋预算 F+38：
+     * r1（无 body）按轮首对齐整轮弃 [问一,答一]；r2 body 超预算（大结果在窗）→ 主干仍让位，
+     * 整轮弃 [问二,答二]、最近一轮 [问三,答三] 保住
+     */
+    @Test
+    public void body超预算时主干仍参与让位() {
+        int f = fixedTokens(true);
+        ScriptedModel model = new ScriptedModel(
+                Step.tool("call-1", "bigReport", "{\"topic\":\"A\"}"),
+                Step.done("结论"));
+        List<String> logs = new ArrayList<>();
+        AgentLoopOptions opt = new AgentLoopOptions(10, 60);
+        opt.setContextTokenBudget(f + 38);
+        new ToolAgentRunner().run(model, "系统", "本轮任务",
+                Arrays.<Object>asList(new ToolAgentRunnerOffloadTest.EchoTool(),
+                        new ContextProbeTools(10000)), null, opt, lightOf(logs), trunk3());
+        assertEquals(2, model.views.size());
+        ScriptedModel.RoundView second = model.views.get(1);
+        String sig = String.join("|", signatures(second.messages));
+        assertTrue("P-2：body 超预算的 trim 主干不再逸出预算——第二轮最旧历史已让位: " + sig,
+                !sig.contains("历史问二") && !sig.contains("历史答二"));
+        assertTrue("至少保最近一轮（UserMessage 起头的轮整轮保留）",
+                sig.contains("U:历史问三") && sig.contains("A:历史答三"));
+        assertTrue("被让位主干轮入 digest（生效摘要=末位累计槽，首个旧摘要槽不含本轮内容）",
+                lastDigestOf(second.messages).contains("轮结论：历史答二"));
+        assertTrue("两轮 trim 均有 token 触发驱逐行（含最旧主干条数）",
+                String.join("|", logs).contains("含最旧主干"));
+    }
+
+    /** 末位摘要消息=最新累计版（第二次起裁窗残留首个旧摘要槽，HEAD 既有形态，取末位即生效 digest） */
+    private static String lastDigestOf(List<ChatMessage> messages) {
+        String found = null;
+        for (ChatMessage m : messages) {
+            if (m instanceof UserMessage && ((UserMessage) m).singleText().startsWith("【探索记录摘要")) {
+                found = ((UserMessage) m).singleText();
+            }
+        }
+        return found;
+    }
+
+    /** 三轮主干夹具（问一/答一/问二/答二/问三/答三，各 4 个 CJK 字 est=8/条） */
+    private static List<ChatMessage> trunk3() {
+        return Arrays.<ChatMessage>asList(
+                UserMessage.from("历史问一"), AiMessage.from("历史答一"),
+                UserMessage.from("历史问二"), AiMessage.from("历史答二"),
+                UserMessage.from("历史问三"), AiMessage.from("历史答三"));
+    }
+
+    /** 收日志的轻量 listener（ThreadTrunkTest 专用小夹具） */
+    private static AgentLoopListener lightOf(final List<String> logs) {
+        return new AgentLoopListener() {
+            @Override
+            public void log(String line) {
+                logs.add(line);
+            }
+
+            @Override
+            public boolean shouldStop() {
+                return false;
+            }
+        };
     }
 
     @Test

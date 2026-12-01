@@ -5,8 +5,9 @@ import java.util.List;
 /**
  * Title: OverriddenModelConfigProvider
  * Description: 页面级模型切换装饰器（2026-12 棒3）——把本次请求选定的模型名盖在 delegate 之上，
- * 其余配置（端点/密钥/超时/候选清单）全部透传 delegate。会话 payload 携带框架键
- * {@code modelName} 且命中候选白名单时，装配点用它包装框架 Provider 走
+ * 其余配置（端点/密钥/超时/候选清单）全部透传 delegate。装配点取模型覆盖值的提交通道：
+ * 会话模型覆盖控制键 {@code {prefix}{id}:model-override}（主通道，P-1 起）＋会话 payload 框架键
+ * {@code modelName}（兼容面），命中候选白名单时用本装饰器包装框架 Provider 走
  * {@code LiveModelFactory} 的 override 重载，实现「同一进程、按会话选模型」：
  * <ul>
  *     <li>{@link #getModelName}：恒返回 override 模型名——流式主路径
@@ -20,6 +21,12 @@ import java.util.List;
  * </ul>
  * 有意不按 purposeType 区分：本装饰器只服务单次 build 装配点（当前仅 AGENT 用途），
  * 生死都在装配现场，不做跨用途语义。
+ * <p>
+ * 已知理论碰撞登记（2026-12 组①审查 P-6，备案不修）：delegate 签名自身含
+ * {@code |model-override=} 标记（配置出含此字样的模型名，或装饰器套装饰器）时，
+ * 可构造出不同 (delegate, override) 对同签；后果仅是 RefreshableChatModel/RawSse
+ * client 缓存错配复用（构造读 provider 方法直取，不发请求解析签名），现实触发需配置级巧合。
+ * 追加段方案对任意业务自实现 Provider 的鲁棒性取舍维持现状。
  *
  * @author Sharp
  * @since 2026/12/1

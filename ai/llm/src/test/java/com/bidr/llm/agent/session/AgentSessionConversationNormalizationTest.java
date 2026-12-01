@@ -123,6 +123,37 @@ public class AgentSessionConversationNormalizationTest {
         throw new AssertionError("状态未在超时内变为 " + expected);
     }
 
+    /**
+     * 组① P-7 消窗：FINISHED 快照先于对话落库（终态 saveState 在 appendSessionConversation 之前），
+     * waitStatus 直接断言 conversationId 存在先读后写的 flake 窗——断言前以 store 快照轮询
+     * conversationId 非空（落库完成的真实信号），返回含回写 id 的最新快照
+     */
+    private static AgentSessionState waitConversationId(InMemoryAgentSessionStore store,
+                                                        String sessionId) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline) {
+            AgentSessionState current = store.getState(sessionId);
+            if (current != null && current.getConversationId() != null) {
+                return current;
+            }
+            Thread.sleep(20);
+        }
+        throw new AssertionError("conversationId 未在超时内落快照");
+    }
+
+    /** 通用条件轮询（终态之后的尾段写点对账：FINISHED 可见 ≠ 尾段已写完） */
+    private static void waitFor(String what, java.util.function.BooleanSupplier condition)
+            throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline) {
+            if (condition.getAsBoolean()) {
+                return;
+            }
+            Thread.sleep(20);
+        }
+        throw new AssertionError(what + " 未在超时内满足");
+    }
+
     private static Map<String, Object> payload() {
         Map<String, Object> payload = new HashMap<>();
         payload.put("instruction", INSTRUCTION);
@@ -151,10 +182,11 @@ public class AgentSessionConversationNormalizationTest {
         waitStatus(store, state.getSessionId(), AgentSessionState.FINISHED);
 
         // 首写：appendUser 收到 null（新建），新 id 回写 state 并落快照
-        String id1 = state.getConversationId();
+        // （P-7 消窗：FINISHED 先于对话落库，先轮询 conversationId 再断言）
+        AgentSessionState settled = waitConversationId(store, state.getSessionId());
+        String id1 = settled.getConversationId();
         assertNotNull(id1);
         assertEquals(Collections.singletonList(null), conv.receivedIds);
-        assertEquals(id1, store.getState(state.getSessionId()).getConversationId());
         AgentConversation conversation = conv.conversations.get(id1);
         assertEquals("首条问答对落同一条对话", 1, countByRole(conversation, "user"));
         assertEquals(1, countByRole(conversation, "assistant"));
@@ -162,9 +194,11 @@ public class AgentSessionConversationNormalizationTest {
         // 终态续跑再收口：appendUser 收到既有 id（复用），同一条对话两条问答对
         service.resume(state.getSessionId(), null);
         waitStatus(store, state.getSessionId(), AgentSessionState.FINISHED);
+        waitFor("第二次收口对话落库", () -> conv.receivedIds.size() >= 2);
         assertEquals("第二次收口必须复用既有对话 id", 2, conv.receivedIds.size());
         assertEquals(id1, conv.receivedIds.get(1));
-        assertEquals("归一不换线：state 仍是同一对话 id", id1, state.getConversationId());
+        assertEquals("归一不换线：store 快照仍是同一对话 id", id1,
+                store.getState(state.getSessionId()).getConversationId());
         assertEquals("同一条对话落两条问答对", 2, countByRole(conv.conversations.get(id1), "user"));
         assertEquals(2, countByRole(conv.conversations.get(id1), "assistant"));
     }
@@ -179,7 +213,7 @@ public class AgentSessionConversationNormalizationTest {
 
         AgentSessionState state = service.start(agent.agentKey(), payload(), "alice");
         waitStatus(store, state.getSessionId(), AgentSessionState.FINISHED);
-        String id1 = state.getConversationId();
+        String id1 = waitConversationId(store, state.getSessionId()).getConversationId();
         assertNotNull(id1);
 
         // 对话过期/被删（TTL 先到同形态）：从存储里消失
@@ -189,11 +223,14 @@ public class AgentSessionConversationNormalizationTest {
         waitStatus(store, state.getSessionId(), AgentSessionState.FINISHED);
 
         assertEquals("appendUser 仍先尝试既有 id", id1, conv.receivedIds.get(1));
-        String id2 = state.getConversationId();
+        // 回退新建：轮询到快照 conversationId 变为非既有 id（新 id 已回写落快照）再断言
+        waitFor("回退新建的 conversationId 回写", () -> {
+            AgentSessionState current = store.getState(state.getSessionId());
+            return current.getConversationId() != null && !id1.equals(current.getConversationId());
+        });
+        String id2 = store.getState(state.getSessionId()).getConversationId();
         assertNotNull("回退新建后 state 必须更新为新 id", id2);
         assertNotEquals(id1, id2);
-        assertEquals("新 id 落快照（下次收口继续归一到新对话）", id2,
-                store.getState(state.getSessionId()).getConversationId());
         assertEquals(1, countByRole(conv.conversations.get(id2), "user"));
         assertEquals(1, countByRole(conv.conversations.get(id2), "assistant"));
     }
@@ -211,8 +248,8 @@ public class AgentSessionConversationNormalizationTest {
         AgentSessionState s2 = service.start(agent.agentKey(), payload(), "alice");
         waitStatus(store, s2.getSessionId(), AgentSessionState.FINISHED);
 
-        String id1 = s1.getConversationId();
-        String id2 = s2.getConversationId();
+        String id1 = waitConversationId(store, s1.getSessionId()).getConversationId();
+        String id2 = waitConversationId(store, s2.getSessionId()).getConversationId();
         assertNotNull(id1);
         assertNotNull(id2);
         assertNotEquals("不同 session 不得归一到同一条对话", id1, id2);

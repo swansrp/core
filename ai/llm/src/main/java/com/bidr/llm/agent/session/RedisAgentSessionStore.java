@@ -265,6 +265,28 @@ public class RedisAgentSessionStore implements AgentSessionStore {
         return Boolean.TRUE.equals(redisService.hasKey(stopKey(sessionId)));
     }
 
+    /**
+     * 模型覆盖控制键（sticky 模型切换，P-1）：形态照既有 pause/guidance 控制键——独立 String 键、
+     * 寿命随会话 TTL supplier 每次写入现取；写空白值＝删除键（清除覆盖）。
+     * 🔴 有意<b>不进</b> {@link #clearControls}：sticky 语义要求覆盖跨 run（含终态续跑）存活，
+     * 与暂停/停止等「单 run 传信」键不同族；随会话 TTL 终了自然过期
+     */
+    @Override
+    public void saveModelOverride(String sessionId, String modelName) {
+        String key = modelOverrideKey(sessionId);
+        if (modelName == null || modelName.trim().isEmpty()) {
+            redisService.delete(key);
+            return;
+        }
+        redisService.set(key, ttlSeconds(), modelName.trim());
+    }
+
+    @Override
+    public String readModelOverride(String sessionId) {
+        String value = redisService.get(modelOverrideKey(sessionId), String.class);
+        return value == null || value.trim().isEmpty() ? null : value.trim();
+    }
+
     @Override
     public void clearControls(String sessionId) {
         redisService.delete(pauseKey(sessionId));
@@ -326,6 +348,10 @@ public class RedisAgentSessionStore implements AgentSessionStore {
 
     private String stopKey(String sessionId) {
         return keyPrefix + sessionId + ":stop";
+    }
+
+    private String modelOverrideKey(String sessionId) {
+        return keyPrefix + sessionId + ":model-override";
     }
 
     private String viewKey(String sessionId) {
