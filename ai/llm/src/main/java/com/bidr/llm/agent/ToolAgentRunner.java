@@ -44,10 +44,6 @@ public class ToolAgentRunner {
     /** 工具参数 JSON 解析器（自实现：0.33 的 ToolExecutionRequestUtil 为包私有不可复用） */
     private static final ObjectMapper ARG_OM = new ObjectMapper();
 
-    /** 工具循环上下文滑动窗口固定头部条数：system + 首轮 user（不可裁剪）；
-     *  无 system 时头部仅首轮 user（1 条，见 trimToolMemory 动态计算） */
-    private static final int MEMORY_HEAD = 2;
-
     /**
      * 运行一个工具循环会话
      *
@@ -76,8 +72,27 @@ public class ToolAgentRunner {
     public AgentLoopResult run(ChatModel model, String systemPrompt, String userPrompt,
                                List<Object> toolObjects, List<FunctionalTool> functionalTools,
                                AgentLoopOptions options, AgentLoopListener listener) {
+        // 既有调用点一律走这里：无会话主干（空列表）＝与棒1 引入前的行为逐字节一致
+        return run(model, systemPrompt, userPrompt, toolObjects, functionalTools, options, listener,
+                Collections.<ChatMessage>emptyList());
+    }
+
+    /**
+     * 运行一个工具循环会话（带会话对话主干，棒1「session 线程语义」）：
+     * {@code threadTrunk} 为同 session 历史对话归约出的主干消息（见 {@link SessionThreadReducer}），
+     * 在 System 消息之后、本轮新 User 消息之前按对话顺序垫入——每个 run 都带着会话主干，追问才连续。
+     * 主干参与 token 预算切点（超预算最旧主干轮先出，保留 System＋本轮 User＋近段主干）；
+     * 条数窗口（memoryWindow）不作用于主干。null/空主干＝与无主干重载行为一致
+     *
+     * @param threadTrunk 会话对话主干（UserMessage/AiMessage 混排，时序即对话顺序；null 视为空）
+     */
+    public AgentLoopResult run(ChatModel model, String systemPrompt, String userPrompt,
+                               List<Object> toolObjects, List<FunctionalTool> functionalTools,
+                               AgentLoopOptions options, AgentLoopListener listener,
+                               List<ChatMessage> threadTrunk) {
         AgentLoopListener sink = listener == null ? AgentLoopListener.NONE : listener;
         AgentLoopOptions opt = options == null ? new AgentLoopOptions() : options;
+        List<ChatMessage> trunk = threadTrunk == null ? Collections.<ChatMessage>emptyList() : threadTrunk;
         // 停止检查透传至 LLM 等待层：等待期间轮询停止键，跨实例停止键也能快速收口（不只靠线程中断）
         ChatModel logged = new LoggingModel(model, sink::log, sink::shouldStop);
         // ---- L1 上下文预算治理：阈值三级取值（option 正值 > sys_config > 默认全关，I9 关闭态零行为变化）----
@@ -132,6 +147,13 @@ public class ToolAgentRunner {
         // system 槽可空：无框架级纪律可发时不加 SystemMessage（业务内容由调用方拼入 user 提示）
         if (systemPrompt != null && !systemPrompt.trim().isEmpty()) {
             messages.add(SystemMessage.from(systemPrompt));
+        }
+        // 会话对话主干（棒1）：System 之后、本轮新 User 之前按对话顺序垫入（同 session 历史问答，
+        // 见 SessionThreadReducer）；trunkSize 随驱逐收缩，trimToolMemory 据此定位本轮 User 消息
+        int trunkSize = 0;
+        if (!trunk.isEmpty()) {
+            messages.addAll(trunk);
+            trunkSize = trunk.size();
         }
         messages.add(UserMessage.from(userPrompt));
         Map<String, String> toolCache = new HashMap<>();
@@ -223,7 +245,7 @@ public class ToolAgentRunner {
                     messages.add(UserMessage.from("【用户插话】" + interjection.trim()));
                     sink.log("插话注入（第 " + round + " 轮）：用户运行期插话已进入本轮上下文");
                 }
-                trimToolMemory(messages, opt, fixedOverheadTokens, tokenBudget, stats);
+                trunkSize = trimToolMemory(messages, opt, fixedOverheadTokens, tokenBudget, stats, trunkSize);
                 logContextMeter(sink, stats, messages, fixedOverheadTokens, tokenBudget, offloadOn);
                 ChatResponse resp = logged.chat(ChatRequest.builder()
                         .messages(messages).toolSpecifications(specs).build());
@@ -348,7 +370,7 @@ public class ToolAgentRunner {
                         + "且无法自决的真歧义时，可调用 askUser 向用户确认后立即输出最终结论。"
                         + "请基于已有信息立即输出最终结论。"));
             }
-            trimToolMemory(messages, opt, fixedOverheadTokens, tokenBudget, stats);
+            trunkSize = trimToolMemory(messages, opt, fixedOverheadTokens, tokenBudget, stats, trunkSize);
             logContextMeter(sink, stats, messages, fixedOverheadTokens, tokenBudget, offloadOn);
             int closingLimit = Math.max(1, opt.getCloseoutMaxRounds());
             int closingRounds = 0;
@@ -759,22 +781,37 @@ public class ToolAgentRunner {
         return toolObjects.get(0);
     }
 
-    /** 工具循环上下文滑动窗口：保留 system+首轮 user（+摘要归档），中段只留最近 window 条；
-     *  切点对齐到非工具结果消息，避免拆散「AI 工具调用↔结果」配对导致协议报错；
-     *  钉住工具（如 askUser）的消息对被驱逐前提取到头部永久保留（用户已确认口径不可遗忘）；
-     *  被驱逐的非钉住消息确定性压缩为摘要归档（零 LLM 成本）插入头部，模型裁窗后仍知探索过什么。
+    /** 工具循环上下文滑动窗口（trunk-aware，棒1）：保留 system+会话主干+本轮 user（+摘要归档），
+     *  其后中段只留最近 window 条；切点对齐到非工具结果消息，避免拆散「AI 工具调用↔结果」配对
+     *  导致协议报错；钉住工具（如 askUser）的消息对被驱逐前提取到头部永久保留（用户已确认口径
+     *  不可遗忘）；被驱逐的非钉住消息确定性压缩为摘要归档（零 LLM 成本）插入头部，模型裁窗后
+     *  仍知探索过什么。
+     *  <p>主干维度（棒1）：主干=System 之后、本轮 User 之前的对话段。条数窗口<b>不作用于主干</b>
+     *  （主干无工具消息，window 只管工具记忆）；token 预算<b>作用于主干</b>——body 段（本轮 User
+     *  之后）全装得下才继续反向累加主干（新→旧），超预算即最旧主干轮先出（保留 System＋本轮
+     *  User＋近段主干），被驱逐主干轮的 assistant 句照常入 digest 归档（「· 轮结论：」行）。
+     *  主干为空（trunkSize=0）时各段边界与改造前逐值相同 ⇒ 行为逐字节一致（I9）。
      *  <p>token 维度预算（L1 治理，I11 双约束取更严）：条数切点算法一行不改（I9 关闭态逐条等价），
      *  tokenBudget&gt;0 时另算反向累加切点，两者取更严（max：保留段须同时满足两上限）后仍统一走
      *  同一段切点回退（I1）；
      *  驱逐出口唯一——无论哪个维度触发都走同一条 digest 路径（I12），不新增摘要格式、不新增 LLM 调用。
      *  <p>private（非公共 API，仅供 run() 内部调用）：token 切点与关闭态等价性经 run() 黑盒测试覆盖
      *  （签名含私有嵌套类型 RunStats，同包测试无法直打）。
-     *  引用不变式：I1/I2/I3/I9/I11/I12/I15（A9：recallUsable 时 digest 行内写句柄+指令行，同源见 run()） */
-    private void trimToolMemory(List<ChatMessage> messages, AgentLoopOptions opt, int fixedOverheadTokens,
-                                int tokenBudget, RunStats stats) {
-        // 头部保留：有 system 时 system+首轮 user 两条，无 system 时仅首轮 user 一条（与组装口径联动）
-        int headEnd = (!messages.isEmpty() && messages.get(0) instanceof SystemMessage)
-                ? MEMORY_HEAD : MEMORY_HEAD - 1;
+     *  引用不变式：I1/I2/I3/I9/I11/I12/I15（A9：recallUsable 时 digest 行内写句柄+指令行，同源见 run()）
+     *
+     * @param trunkSize 当前在窗的主干消息条数（System 之后、本轮 User 之前；随驱逐收缩，
+     *                  由 run() 持有并回传更新——主干含 UserMessage，不能靠扫描定位本轮 User）
+     * @return 驱逐后的主干剩余条数（调用方回写 trunkSize）
+     */
+    private int trimToolMemory(List<ChatMessage> messages, AgentLoopOptions opt, int fixedOverheadTokens,
+                               int tokenBudget, RunStats stats, int trunkSize) {
+        // ---- 段定位：[0,sysEnd)=System | [sysEnd,userPos)=主干 | [userPos,userEnd)=本轮 User
+        //      | [userEnd,headEnd)=旧摘要（0/1 条） | [headEnd,size)=工具记忆 ----
+        boolean hasSystem = !messages.isEmpty() && messages.get(0) instanceof SystemMessage;
+        int sysEnd = hasSystem ? 1 : 0;
+        int userPos = Math.min(sysEnd + trunkSize, messages.size());
+        int userEnd = Math.min(userPos + 1, messages.size());
+        int headEnd = userEnd;
         String oldDigest = "";
         if (messages.size() > headEnd && messages.get(headEnd) instanceof UserMessage) {
             String t = ((UserMessage) messages.get(headEnd)).singleText();
@@ -790,54 +827,97 @@ public class ToolAgentRunner {
             }
         }
         int window = opt.getMemoryWindow();
-        // 步骤 A：条数切点——既有算法原样（-1=未触发）；条数未超时不能直接 return，还须判 token 分支（I11）
+        // 步骤 A：条数切点——既有算法原样（-1=未触发）；主干在 [0,headEnd) 头段内，条数窗口不作用
+        // （I-T1 memoryWindow 不作用于主干）；条数未超时不能直接 return，还须判 token 分支（I11）
         int fromCount = messages.size() <= headEnd + window ? -1 : messages.size() - window;
-        // 步骤 B：token 切点——从尾部反向累加估算（含 specs 固定开销 + head 段），超预算即止（I8 宁高不低）
+        // 步骤 B：token 切点——body 段从尾部反向累加估算（含 specs 固定开销 + 固定头段），
+        // 超预算即止（I8 宁高不低）；body 全装下再继续反向累加主干（新→旧），最旧主干轮先出（棒1）
         int fromToken = -1;
-        if (tokenBudget > 0 && messages.size() > headEnd) {
+        int trunkFrom = -1;
+        if (tokenBudget > 0) {
             long acc = (long) fixedOverheadTokens
-                    + ContextTokenEstimator.estimateMessages(messages.subList(0, headEnd));
-            int i = messages.size() - 1;
-            while (i >= headEnd) {
-                int est = ContextTokenEstimator.estimateMessage(messages.get(i));
-                if (acc + est > tokenBudget) {
-                    break;
+                    + ContextTokenEstimator.estimateMessages(messages.subList(0, sysEnd))
+                    + ContextTokenEstimator.estimateMessages(messages.subList(userPos, headEnd));
+            if (messages.size() > headEnd) {
+                int i = messages.size() - 1;
+                while (i >= headEnd) {
+                    int est = ContextTokenEstimator.estimateMessage(messages.get(i));
+                    if (acc + est > tokenBudget) {
+                        break;
+                    }
+                    acc += est;
+                    i--;
                 }
-                acc += est;
-                i--;
+                fromToken = i + 1;
+                // 步骤 D 兜底：尾部最近一组自身就超预算时回退保留最近一组——不裁空、不抛
+                if (fromToken > messages.size() - 1) {
+                    fromToken = messages.size() - 1;
+                }
             }
-            fromToken = i + 1;
-            // 步骤 D 兜底：尾部最近一组自身就超预算时回退保留最近一组——不裁空、不抛
-            if (fromToken > messages.size() - 1) {
-                fromToken = messages.size() - 1;
+            // body 全保留仍在预算内 → 主干参与切点（棒1）：新→旧反向累加，超预算最旧主干轮先出。
+            // body 自身触发驱逐（fromToken>headEnd）或条数触发时主干不动——最新的内容优先保留，
+            // 更旧的主干轮经下一轮 trim 继续让位（trunkSize 已收缩，切点定位不受影响）
+            if ((fromToken <= headEnd) && fromCount < 0 && userPos > sysEnd) {
+                int j = userPos - 1;
+                while (j >= sysEnd) {
+                    int est = ContextTokenEstimator.estimateMessage(messages.get(j));
+                    if (acc + est > tokenBudget) {
+                        break;
+                    }
+                    acc += est;
+                    j--;
+                }
+                trunkFrom = j + 1;
+                if (trunkFrom <= sysEnd) {
+                    // 全部主干仍装得下 → 主干维度未触发
+                    trunkFrom = -1;
+                }
             }
             // 全保留仍在预算内 → 本维度无需驱逐（fromToken==headEnd 语义归一为未触发）
             if (fromToken <= headEnd) {
                 fromToken = -1;
             }
         }
-        if (fromCount < 0 && fromToken < 0) {
-            return;
+        if (fromCount < 0 && fromToken < 0 && trunkFrom < 0) {
+            return trunkSize;
         }
         // 双约束取更严（保留段须同时满足条数与预算两个上限 → 取更靠后/驱逐更多的切点，I11）；
-        // 单维度触发时取触发者
+        // 单维度触发时取触发者（主干切点独立于 body 切点，两段可同时驱逐）
         int from = fromCount < 0 ? fromToken : (fromToken < 0 ? fromCount : Math.max(fromCount, fromToken));
         // 切点回退避拆对（唯一防线，token 新切点同样必须再走这一段，I1）
         while (from > headEnd && messages.get(from) instanceof ToolExecutionResultMessage) {
             from--;
         }
-        if (from <= headEnd) {
-            return;
+        boolean evictBody = from > headEnd;
+        boolean evictTrunk = trunkFrom > sysEnd;
+        if (!evictBody && !evictTrunk) {
+            return trunkSize;
         }
-        // 步骤 C：驱逐单一出口（I12）——钉住搬移 + digest 归档 + 重组，条数/token 触发共用
-        boolean tokenTriggered = fromToken >= 0 && (fromCount < 0 || fromToken >= fromCount);
-        List<ChatMessage> pinned = pinnedBefore(messages, headEnd, from, opt.getPinnedTools());
+        // 步骤 C：驱逐单一出口（I12）——钉住搬移 + digest 归档 + 重组，条数/token/主干触发共用
+        boolean tokenTriggered = (fromToken >= 0 && (fromCount < 0 || fromToken >= fromCount))
+                || evictTrunk;
+        // 待驱逐清单：主干最旧段在前、body 段在后（digest 时序即对话/探索时序）
+        List<ChatMessage> evicted = new ArrayList<>();
+        if (evictTrunk) {
+            evicted.addAll(messages.subList(sysEnd, trunkFrom));
+        }
+        if (evictBody) {
+            evicted.addAll(messages.subList(headEnd, from));
+        }
+        List<ChatMessage> pinned = pinnedBefore(evicted, opt.getPinnedTools());
         // A10/I16：驱逐即归档——凡即将对模型不可见的工具结果原文一律进 run 缓冲，与摘要行内句柄（I15）
         // 同一批 id，杜绝"给了句柄却无处取数"的半开态；钉住对搬回窗内仍可见，不入本表
-        archiveEvicted(messages, headEnd, from, pinned, stats);
-        String digestNew = digestOf(messages, headEnd, from, pinned, stats.recallUsable);
-        List<ChatMessage> tail = new ArrayList<>(messages.subList(from, messages.size()));
-        messages.subList(headEnd, messages.size()).clear();
+        archiveEvicted(evicted, pinned, stats);
+        String digestNew = digestOf(evicted, pinned, stats.recallUsable);
+        // 重组：[0,headEnd)（System+主干余量+本轮 User+旧摘要残留槽）+ 新摘要 + 钉住对 + body 保留段。
+        // ⚠️ 旧摘要<b>消息体</b>保留在头部（I9 逐字节等价：HEAD 既有形态＝第二次起裁窗残留首个旧摘要槽、
+        // 新摘要追加其后，生效摘要取末位）；其文本仍并入 oldDigest+digestNew 随新槽重发
+        List<ChatMessage> head = new ArrayList<>(messages.subList(0, sysEnd));
+        head.addAll(messages.subList(evictTrunk ? trunkFrom : sysEnd, headEnd));
+        List<ChatMessage> tail = new ArrayList<>(messages.subList(evictBody ? from : headEnd, messages.size()));
+        int evictedCount = evicted.size();
+        messages.clear();
+        messages.addAll(head);
         String digest = trimDigest(oldDigest + digestNew);
         if (!digest.isEmpty()) {
             // A9：回捞指令行落在 DIGEST_PREFIX 之后、正文之前，仅 recallUsable 时存在（I15 同源）；
@@ -847,10 +927,11 @@ public class ToolAgentRunner {
         }
         messages.addAll(pinned);
         messages.addAll(tail);
-        stats.totalEvicted += from - headEnd - pinned.size();
+        stats.totalEvicted += evictedCount - pinned.size();
         if (tokenTriggered) {
             stats.sink.log("token 预算触发驱逐：保留尾部 " + tail.size() + " 条（钉住对 " + pinned.size()
-                    + " 条搬移头部保留），驱逐入摘要 " + (from - headEnd - pinned.size()) + " 条");
+                    + " 条搬移头部保留），驱逐入摘要 " + (evictedCount - pinned.size()) + " 条"
+                    + (evictTrunk ? "（含最旧主干 " + (trunkFrom - sysEnd) + " 条）" : ""));
         }
         // 步骤 D：软超只观测不迭代——钉住对不可驱逐致保留段仍超预算时告警一次即止（防不可终止）
         if (tokenBudget > 0) {
@@ -859,6 +940,8 @@ public class ToolAgentRunner {
                 log.warn("上下文 token 预算软超: 估算 {} > 预算 {}（钉住对不可驱逐所致）", estNow, tokenBudget);
             }
         }
+        // 主干驱逐后回传剩余条数：主干占 [sysEnd, userPos)，保留段 [trunkFrom, userPos)
+        return evictTrunk ? Math.max(0, userPos - trunkFrom) : trunkSize;
     }
 
     /** 工具结果入场统一收敛点（三处 add 全走此处）：卸载判定在 messages.add 之前（I2 只替换文本
@@ -931,13 +1014,13 @@ public class ToolAgentRunner {
      *  追加「（句柄=tool_call_id）」——原文恒可取回（A10/I16 的 run 缓冲；会话链另有事件流副本，I4），
      *  句柄即 recallToolResult 取数键，
      *  被驱逐结果与入场卸载指针（I7）同等可回捞；false（关闭态）不写，digest 逐字符不变（I9） */
-    private static String digestOf(List<ChatMessage> messages, int headEnd, int from, List<ChatMessage> pinned,
+    private static String digestOf(List<ChatMessage> evicted, List<ChatMessage> pinned,
                                    boolean withHandles) {
         Set<ChatMessage> kept = Collections.newSetFromMap(new IdentityHashMap<>());
         kept.addAll(pinned);
         StringBuilder sb = new StringBuilder();
-        for (int i = headEnd; i < from; i++) {
-            ChatMessage m = messages.get(i);
+        for (int i = 0; i < evicted.size(); i++) {
+            ChatMessage m = evicted.get(i);
             if (kept.contains(m) || !(m instanceof AiMessage)) {
                 continue;
             }
@@ -946,9 +1029,9 @@ public class ToolAgentRunner {
                 int j = i + 1;
                 for (ToolExecutionRequest r : ai.toolExecutionRequests()) {
                     sb.append("· ").append(r.name()).append("(").append(brief(r.arguments(), 60)).append(")");
-                    if (j < from && messages.get(j) instanceof ToolExecutionResultMessage
-                            && !kept.contains(messages.get(j))) {
-                        sb.append(" → ").append(brief(((ToolExecutionResultMessage) messages.get(j)).text(), 100));
+                    if (j < evicted.size() && evicted.get(j) instanceof ToolExecutionResultMessage
+                            && !kept.contains(evicted.get(j))) {
+                        sb.append(" → ").append(brief(((ToolExecutionResultMessage) evicted.get(j)).text(), 100));
                         if (withHandles) {
                             sb.append("（句柄=").append(r.id()).append("）");
                         }
@@ -965,12 +1048,11 @@ public class ToolAgentRunner {
 
     /** 驱逐区段内「对模型不可见的工具结果」原文归档进 run 缓冲（A10/I16）：与 digestOf 同一套
      *  区间与钉住跳过判据，故归档集恒为摘要行内句柄集（I15 不半开）；指针文本本身再归档无意义，跳过 */
-    private static void archiveEvicted(List<ChatMessage> messages, int headEnd, int from,
-                                       List<ChatMessage> pinned, RunStats stats) {
+    private static void archiveEvicted(List<ChatMessage> evicted, List<ChatMessage> pinned, RunStats stats) {
         Set<ChatMessage> kept = Collections.newSetFromMap(new IdentityHashMap<>());
         kept.addAll(pinned);
-        for (int i = headEnd; i < from; i++) {
-            ChatMessage m = messages.get(i);
+        for (int i = 0; i < evicted.size(); i++) {
+            ChatMessage m = evicted.get(i);
             if (kept.contains(m) || !(m instanceof ToolExecutionResultMessage)) {
                 continue;
             }
@@ -999,14 +1081,14 @@ public class ToolAgentRunner {
     /** 提取即将被驱逐区段内的钉住消息对：命中钉住工具名的 AI 调用消息及其紧随的全部结果
      *  （同消息多工具调用时整对保留，避免部分结果缺失触发端点协议报错；
      *  已钉在头部的历史对按引用去重，不重复追加） */
-    private static List<ChatMessage> pinnedBefore(List<ChatMessage> messages, int headEnd, int from, Set<String> pinnedTools) {
+    private static List<ChatMessage> pinnedBefore(List<ChatMessage> evicted, Set<String> pinnedTools) {
         List<ChatMessage> pinned = new ArrayList<>();
         if (pinnedTools == null || pinnedTools.isEmpty()) {
             return pinned;
         }
         Set<ChatMessage> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (int i = headEnd; i < from; i++) {
-            ChatMessage m = messages.get(i);
+        for (int i = 0; i < evicted.size(); i++) {
+            ChatMessage m = evicted.get(i);
             if (!(m instanceof AiMessage) || seen.contains(m)) {
                 continue;
             }
@@ -1026,9 +1108,9 @@ public class ToolAgentRunner {
             }
             pinned.add(ai);
             seen.add(ai);
-            for (int j = i + 1; j < from && messages.get(j) instanceof ToolExecutionResultMessage; j++) {
-                pinned.add(messages.get(j));
-                seen.add(messages.get(j));
+            for (int j = i + 1; j < evicted.size() && evicted.get(j) instanceof ToolExecutionResultMessage; j++) {
+                pinned.add(evicted.get(j));
+                seen.add(evicted.get(j));
             }
         }
         return pinned;

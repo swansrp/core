@@ -44,6 +44,14 @@ public class LlmConfigTemplateCoverageTest {
     /** 运行期可覆盖标记后面必须点到真实存在的参数名，否则就是给运维一个查不到的键 */
     private static final Pattern SYS_CONFIG_REF = Pattern.compile("sys_config:\\s*([A-Z][A-Z0-9_]*)");
 
+    /**
+     * 非 {@code @Value} 形态的键（Environment/Binder 读取，代码里没有 ${llm...} 占位符可扫）：
+     * 2026-12 {@code llm.models}（候选模型清单）经 Binder 绑定＝yml 数组与逗号分隔两种形态都收。
+     * 在此显式登记进代码侧键集合，防「改读法后模板叶子被对账腿误判为多写」；
+     * 改动这些键的读法时同步维护本清单与模板叶子。
+     */
+    private static final Set<String> BINDER_READ_KEYS = new TreeSet<>(Collections.singletonList("llm.models"));
+
     private Set<String> codeKeys() throws IOException {
         Assert.assertTrue("找不到 " + CODE_DIR.toAbsolutePath() + "（工作目录假设被破坏，扫描假设失效）",
                 Files.isDirectory(CODE_DIR));
@@ -61,6 +69,7 @@ public class LlmConfigTemplateCoverageTest {
             }
         }
         Assert.assertFalse("代码里没有任何 ${llm...} 占位符＝扫描假设坏了（本守卫会假绿）", keys.isEmpty());
+        keys.addAll(BINDER_READ_KEYS);
         return keys;
     }
 

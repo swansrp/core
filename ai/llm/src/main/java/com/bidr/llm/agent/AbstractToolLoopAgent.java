@@ -235,8 +235,12 @@ public abstract class AbstractToolLoopAgent<S> implements AutonomousAgentDefinit
             String attachmentPrefix = attachmentContext(ctx);
             String prompt = attachmentPrefix.isEmpty() ? businessPrompt
                     : attachmentPrefix + "\n\n" + (businessPrompt == null ? "" : businessPrompt);
+            // 会话对话主干（棒1）：threadContext()=false 的定义不透传（空列表＝现行为逐字节一致）；
+            // 默认 true 的对话型 agent 由会话层在起跑前归约挂上（ctx.setThreadTrunk），这里只负责透传
+            List<dev.langchain4j.data.message.ChatMessage> threadTrunk = threadContext()
+                    ? ctx.getThreadTrunk() : java.util.Collections.emptyList();
             AgentLoopResult result = runner.run(model, systemPrompt, prompt, mergedTools,
-                    functionalTools(state, ctx, payload), loopOptions(), ctx.loopListener());
+                    functionalTools(state, ctx, payload), loopOptions(), ctx.loopListener(), threadTrunk);
             if (result.isStopped()) {
                 // 与直接实现接口同口径：会话层捕获 InterruptedException 收口 STOPPED
                 throw new InterruptedException("用户停止");

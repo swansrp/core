@@ -1,12 +1,15 @@
 package com.bidr.llm.agent.session;
 
 import com.bidr.kernel.exception.ServiceException;
+import com.bidr.llm.agent.AgentLiveModels;
 import com.bidr.llm.agent.AutonomousAgentDefinition;
 import com.bidr.llm.agent.DetachPolicy;
+import com.bidr.llm.agent.SessionThreadReducer;
 import com.bidr.llm.agent.ToolAgentRunner;
 import com.bidr.llm.agent.conversation.AgentConversationService;
 import com.bidr.llm.agent.file.FileRef;
 import com.bidr.llm.agent.sandbox.AgentSandbox;
+import com.bidr.llm.provider.ModelConfigProvider;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -86,6 +89,10 @@ public class AgentSessionService {
      *  行为与改前一致）。只在 start 的请求线程消费——ThreadLocal 归属信息只在那一刻可见 */
     private final ObjectProvider<SessionContextContributor> sessionContextContributorProvider;
 
+    /** 模型配置提供者（可选装配，2026-12 页面级模型切换）：resume 普通恢复放行框架键 modelName 的
+     *  候选白名单校验用；bean 缺席＝校验不过（仅记 info，不阻断恢复，行为与未配清单一致） */
+    private final ObjectProvider<ModelConfigProvider> modelConfigProviderProvider;
+
     private final ScheduledExecutorService heartbeatExecutor =
             Executors.newSingleThreadScheduledExecutor(runnable -> {
                 Thread thread = new Thread(runnable, "agent-session-heartbeat");
@@ -109,17 +116,32 @@ public class AgentSessionService {
         this(store, definitionList, conversationProvider, streamHubProvider, sandboxProvider, null);
     }
 
-    @Autowired
+    /**
+     * 六参构造器（M18 棒2 既有形态）：保留给直接 new 的测试与旧装配点——
+     * 模型配置提供者缺席（resume 放行的框架键 modelName 白名单按不过处理，仅记日志）
+     */
     public AgentSessionService(AgentSessionStore store, List<AutonomousAgentDefinition> definitionList,
                                ObjectProvider<AgentConversationService> conversationProvider,
                                ObjectProvider<AgentSessionStreamHub> streamHubProvider,
                                ObjectProvider<AgentSandbox> sandboxProvider,
                                ObjectProvider<SessionContextContributor> sessionContextContributorProvider) {
+        this(store, definitionList, conversationProvider, streamHubProvider, sandboxProvider,
+                sessionContextContributorProvider, null);
+    }
+
+    @Autowired
+    public AgentSessionService(AgentSessionStore store, List<AutonomousAgentDefinition> definitionList,
+                               ObjectProvider<AgentConversationService> conversationProvider,
+                               ObjectProvider<AgentSessionStreamHub> streamHubProvider,
+                               ObjectProvider<AgentSandbox> sandboxProvider,
+                               ObjectProvider<SessionContextContributor> sessionContextContributorProvider,
+                               ObjectProvider<ModelConfigProvider> modelConfigProviderProvider) {
         this.store = store;
         this.conversationProvider = conversationProvider;
         this.streamHub = streamHubProvider == null ? null : streamHubProvider.getIfAvailable();
         this.sandbox = sandboxProvider == null ? null : sandboxProvider.getIfAvailable();
         this.sessionContextContributorProvider = sessionContextContributorProvider;
+        this.modelConfigProviderProvider = modelConfigProviderProvider;
         for (AutonomousAgentDefinition definition : definitionList) {
             AutonomousAgentDefinition existed = definitions.put(definition.agentKey(), definition);
             if (existed != null) {
@@ -350,6 +372,7 @@ public class AgentSessionService {
             return;
         }
         if (payloadPatch != null && !payloadPatch.isEmpty()) {
+            applyResumeModelOverride(state, payloadPatch);
             log.info("首轮 payload 补丁只对建后未起跑会话生效，普通恢复忽略: sessionId={}", sessionId);
         }
         if (guidance == null || guidance.trim().isEmpty()) {
@@ -410,6 +433,35 @@ public class AgentSessionService {
         log.info("会话终态续跑: session={} 上轮状态={} 原因={}", sessionId, status,
                 previousError == null ? "-" : previousError);
         launch(definition, state, payload, continuationNote(status, previousError, guidance));
+    }
+
+    /**
+     * 普通恢复的框架键放行（2026-12 页面级模型切换）：payloadPatch 携非空白
+     * {@code modelName}（框架自有键，业务键名空间不受影响）且命中候选白名单
+     * （{@link AgentLiveModels} 同一把尺：清单 ∪ 当前生效模型；Provider 缺席/清单未配＝不过）——
+     * 仅该键覆盖进 {@code state.payload}（键覆盖＝sticky，随快照落库：本轮之后的执行装配与
+     * 终态续跑据此生效）并 saveState＋log.info；未命中仅 log.info（HTTP 线程不写事件流，
+     * 装配侧回落说明由 run 线程 {@code AgentLiveModels#forSession} 记）。其余补丁键维持
+     * 「普通恢复忽略」；deferred/resumeTerminal 两条通路零改动。
+     */
+    private void applyResumeModelOverride(AgentSessionState state, Map<String, Object> payloadPatch) {
+        String requested = AgentLiveModels.requestedModelName(payloadPatch);
+        if (requested == null) {
+            return;
+        }
+        String sessionId = state.getSessionId();
+        ModelConfigProvider provider = modelConfigProviderProvider == null
+                ? null : modelConfigProviderProvider.getIfAvailable();
+        String allowed = AgentLiveModels.resolveWhitelisted(provider, requested);
+        if (allowed == null) {
+            log.info("恢复请求的模型 {} 不在候选清单（或清单未配/Provider 缺席），维持原模型: sessionId={}",
+                    requested, sessionId);
+            return;
+        }
+        state.setPayload(mergePayload(state.getPayload(),
+                Collections.singletonMap(AgentLiveModels.PAYLOAD_KEY_MODEL_NAME, allowed)));
+        store.saveState(state);
+        log.info("恢复请求切换模型 {} 已合并进会话参数（此后执行与续跑生效）: sessionId={}", allowed, sessionId);
     }
 
     /** 续跑说明（引擎首轮注入的用户消息）：只讲事实与要求，不暴露内部机制。
@@ -650,6 +702,18 @@ public class AgentSessionService {
         String sessionId = state.getSessionId();
         AgentSessionContext ctx = new AgentSessionContext(state, store, payload, streamHub);
         ctx.setContinuationNote(continuationNote);
+        // 会话线程语义（棒1）：对话型 agent（threadContext 默认 true）每 run 起跑前读本 session
+        // 全部事件归约为对话主干挂上下文——必须在发本 run 的 RUN_START 之前读，归约到的才严格是
+        // 历史轮（含本 run 事件会把它自己的指令重复垫进上下文）。读失败只降级不垫主干，不阻断起跑。
+        // 任务型 agent（显式覆写 false）零改动：不读、不归约、不透传
+        if (definition.threadContext()) {
+            try {
+                ctx.setThreadTrunk(SessionThreadReducer.reduce(store.events(sessionId, 0)));
+            } catch (Exception e) {
+                log.warn("会话对话主干归约失败（本 run 不垫主干）, sessionId={}, error={}",
+                        sessionId, e.getMessage());
+            }
+        }
         Map<String, Object> startPayload = new HashMap<>();
         startPayload.put("agentKey", state.getAgentKey());
         startPayload.put("payload", payload);
@@ -730,9 +794,15 @@ public class AgentSessionService {
     }
 
     /**
-     * 通用历史对话落盘（自主会话=单轮对话）：定义实现 {@link AutonomousAgentDefinition#conversationQuestion}
-     * 返回非空才写；user=问题展示文本，assistant=结论摘要/失败原因/停止说明（含 sessionId 供回放定位），
-     * agentCode=agentKey（与统一注册中心同构）。对话是辅助链路，异常只记日志不影响会话状态
+     * 通用历史对话落盘（棒1 起=按 session 归一续写）：定义实现
+     * {@link AutonomousAgentDefinition#conversationQuestion} 返回非空才写；
+     * user=问题展示文本，assistant=结论摘要/失败原因/停止说明（含 sessionId 供回放定位），
+     * agentCode=agentKey（与统一注册中心同构）。
+     * <p>对话 id 归一（全局生效，非 per-agent）：state.conversationId 非空 ⇒ appendUser 传该 id
+     * 复用既有对话（同一 session 多轮问答在历史里是一条连续记录）；对话已被删/过期（appendUser
+     * 按既有 id 找不到对话）时其内部自动回退新建并返回新 id，此处把新 id 回写 state 并落快照，
+     * 下次收口继续归一到新对话；首写（id 为空）⇒ 照旧新建并回写。insight 族业务自管 conversationId
+     * 的调用不经本方法，不受影响。对话是辅助链路，异常只记日志不影响会话状态
      */
     private void appendSessionConversation(AutonomousAgentDefinition definition, AgentSessionState state,
                                            Map<String, Object> payload) {
@@ -751,10 +821,16 @@ public class AgentSessionService {
             return;
         }
         try {
+            String previousId = state.getConversationId();
             String conversationId = conversationService.appendUser(
-                    definition.conversationAgentCode(payload), null, state.getOperator(), question.trim(), null);
+                    definition.conversationAgentCode(payload), previousId, state.getOperator(), question.trim(), null);
             // 会话↔对话定位广播（M14 棒2 增量）：装配单这类永久面据此记住"这场会话有条对话"
             conversationService.linkSession(state.getSessionId(), conversationId);
+            // 归一记账：首写或回退新建（新 id ≠ 既有 id）都回写 state 并落快照，续写链不断档
+            if (conversationId != null && !conversationId.equals(previousId)) {
+                state.setConversationId(conversationId);
+                store.saveState(state);
+            }
             String content;
             String status;
             if (AgentSessionState.FINISHED.equals(state.getStatus())) {

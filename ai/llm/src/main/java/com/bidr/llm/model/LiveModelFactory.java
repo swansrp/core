@@ -87,16 +87,35 @@ public class LiveModelFactory {
      */
     public ChatModel build(String purposeType, Consumer<String> live,
             Supplier<ChatModel> noProviderFallback, Integer thinkingBudget) {
-        if (provider == null) {
+        return build(purposeType, this.provider, live, noProviderFallback, thinkingBudget);
+    }
+
+    /**
+     * 装配流式进度模型（override 重载，2026-12 页面级模型切换）：调用方传入包装后的
+     * {@link ModelConfigProvider}（如 {@code OverriddenModelConfigProvider}——模型名盖在
+     * 框架 Provider 之上，签名随模型变化 ⇒ 流式 client 缓存与同步腿 cacheKey 天然感知），
+     * 其余装配（代理/重试/live 帧率/同步回落）与原路径完全同口径。
+     * {@code overrideProvider} 为 null 时回落框架 Provider——本重载即原 build 的真实实现
+     * （原 4 参形态委托本重载传 {@code this.provider}，行为逐字节不变）。
+     */
+    public ChatModel build(String purposeType, ModelConfigProvider overrideProvider, Consumer<String> live,
+            Supplier<ChatModel> noProviderFallback, Integer thinkingBudget) {
+        ModelConfigProvider effective = overrideProvider != null ? overrideProvider : this.provider;
+        if (effective == null) {
             return noProviderFallback.get();
         }
         Proxy proxy = LlmDefaultAutoConfiguration.buildProxy(proxyEnable, proxyHost, proxyPort);
-        RawSseStreamingChatModel streaming = new RawSseStreamingChatModel(provider, purposeType, proxy,
+        RawSseStreamingChatModel streaming = new RawSseStreamingChatModel(effective, purposeType, proxy,
                 thinkingBudget);
         ChatModel syncFallback = new RefreshableChatModel(
-                provider, purposeType, syncMaxAttempts, proxy, () -> null);
+                effective, purposeType, syncMaxAttempts, proxy, () -> null);
         long interval = Math.max(LIVE_INTERVAL_MIN_MS, Math.min(LIVE_INTERVAL_MAX_MS, liveIntervalMillis));
         return new StreamingProgressChatModel(streaming, live,
-                provider.getTimeoutSeconds(purposeType), syncFallback, true, interval);
+                effective.getTimeoutSeconds(purposeType), syncFallback, true, interval);
+    }
+
+    /** 框架装配的 Provider（可为 null＝未装配）：会话装配点据此做候选白名单校验与 override 包装 */
+    public ModelConfigProvider getProvider() {
+        return provider;
     }
 }

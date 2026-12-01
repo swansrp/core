@@ -4,8 +4,14 @@ import com.bidr.llm.agent.session.AgentSessionContext;
 import com.bidr.llm.model.LiveModelFactory;
 import com.bidr.llm.model.StreamingProgressChatModel;
 import com.bidr.llm.provider.DbAwareModelConfigProvider;
+import com.bidr.llm.provider.ModelConfigProvider;
+import com.bidr.llm.provider.OverriddenModelConfigProvider;
 import dev.langchain4j.model.chat.ChatModel;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.util.StringUtils;
 
+import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.function.Supplier;
 
 /**
@@ -16,11 +22,23 @@ import java.util.function.Supplier;
  * 其余过程行（轮末思考归档等）走 {@link AgentSessionContext#log}（事件流留痕）。
  * 行分流判据＝{@link StreamingProgressChatModel#isLiveStatusLine}（与发射端同源）；
  * 工厂或框架 Provider 缺席时回落调用方同步模型，行为与未接线一致。
+ * <p>
+ * 页面级模型切换（2026-12）：会话 payload 携带框架键 {@code modelName}（{@link #PAYLOAD_KEY_MODEL_NAME}）
+ * 且命中候选白名单（{@code provider.listModelNames(AGENT)} ∪ 当前生效模型）时，
+ * 经 {@link OverriddenModelConfigProvider} 包装走工厂 override 重载——本次会话用选定模型；
+ * 未命中（清单未配/非法值/框架 Provider 缺席）照旧装配并在事件流记一行回落说明
+ * （forSession 在 run 线程内执行，{@code ctx.log} 是事件流合法记录点）。业务 payload 键
+ * 不受影响：{@code modelName} 是框架自有键，业务定义 {@code model(state,ctx,payload)} 钩子零改动。
+ * </p>
  *
  * @author Sharp
  * @since 2026/10/16
  */
+@Slf4j
 public final class AgentLiveModels {
+
+    /** 框架自有 payload 键：本次会话请求使用的模型名（空白＝未选，忽略；业务键名空间不受影响） */
+    public static final String PAYLOAD_KEY_MODEL_NAME = "modelName";
 
     private AgentLiveModels() {
     }
@@ -36,12 +54,82 @@ public final class AgentLiveModels {
         if (factory == null) {
             return noProviderFallback.get();
         }
-        return factory.build(DbAwareModelConfigProvider.PURPOSE_AGENT, line -> {
+        String requested = requestedModelName(ctx.getPayload());
+        ModelConfigProvider provider = factory.getProvider();
+        if (provider != null && requested != null) {
+            String allowed = resolveWhitelisted(provider, requested);
+            if (allowed != null) {
+                return factory.build(DbAwareModelConfigProvider.PURPOSE_AGENT,
+                        new OverriddenModelConfigProvider(provider, allowed),
+                        liveSink(ctx), noProviderFallback, null);
+            }
+            ctx.log("请求的模型 " + requested + " 不在候选清单，已回落生效默认模型 "
+                    + currentModelName(provider));
+        }
+        return factory.build(DbAwareModelConfigProvider.PURPOSE_AGENT, liveSink(ctx),
+                noProviderFallback, null);
+    }
+
+    /** live 分流回调（思考/应答状态行走 pushLive，归档行走事件流）——两条装配路径共用一份 */
+    private static java.util.function.Consumer<String> liveSink(AgentSessionContext ctx) {
+        return line -> {
             if (StreamingProgressChatModel.isLiveStatusLine(line)) {
                 ctx.pushLive(line);
             } else {
                 ctx.log(line);
             }
-        }, noProviderFallback, null);
+        };
+    }
+
+    /** payload 里的框架键取值：String 且非空白才有效（去空白返回；其余类型/缺席＝未选返回 null） */
+    public static String requestedModelName(Map<String, Object> payload) {
+        if (payload == null) {
+            return null;
+        }
+        Object raw = payload.get(PAYLOAD_KEY_MODEL_NAME);
+        if (!(raw instanceof String) || !StringUtils.hasText((String) raw)) {
+            return null;
+        }
+        return ((String) raw).trim();
+    }
+
+    /**
+     * 候选白名单裁决（forSession 装配与 resume 普通恢复共用同一把尺）：
+     * {@code requested} ∈ {@code listModelNames(AGENT) ∪ getModelName(AGENT)} 才放行。
+     * Provider 缺席、清单未配导致当前生效模型为空、provider 读取抛错——一律不放行
+     * （框架增强不阻断主链路，调用方按未命中回落/仅记日志）。
+     *
+     * @return 放行时返回 trim 后的模型名；不放行返回 null
+     */
+    public static String resolveWhitelisted(ModelConfigProvider provider, String requested) {
+        if (provider == null || !StringUtils.hasText(requested)) {
+            return null;
+        }
+        try {
+            LinkedHashSet<String> whitelist = new LinkedHashSet<>();
+            for (String candidate : provider.listModelNames(DbAwareModelConfigProvider.PURPOSE_AGENT)) {
+                if (StringUtils.hasText(candidate)) {
+                    whitelist.add(candidate.trim());
+                }
+            }
+            String current = currentModelName(provider);
+            if (StringUtils.hasText(current)) {
+                whitelist.add(current);
+            }
+            return whitelist.contains(requested) ? requested : null;
+        } catch (Exception e) {
+            log.warn("候选模型白名单读取失败，按未命中处理: requested={}, error={}", requested, e.getMessage());
+            return null;
+        }
+    }
+
+    /** 当前生效模型名（读失败回空串——只用于日志与白名单并入，不再二次猜测） */
+    private static String currentModelName(ModelConfigProvider provider) {
+        try {
+            String model = provider.getModelName(DbAwareModelConfigProvider.PURPOSE_AGENT);
+            return model == null ? "" : model.trim();
+        } catch (Exception e) {
+            return "";
+        }
     }
 }

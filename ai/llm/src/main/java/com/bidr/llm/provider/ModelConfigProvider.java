@@ -51,4 +51,20 @@ public interface ModelConfigProvider {
      * @return 配置签名
      */
     String getConfigSignatureWithoutKey(String purposeType);
+
+    /**
+     * 候选模型清单（2026-12 页面级模型切换）：指定用途允许前端选择的模型名列表，
+     * 非空时第一项充当默认地板（现取模型名空白时的兜底）。
+     * <p>
+     * default 返回空清单＝功能未启用——业务自实现本接口的零兼容成本（不必逐家补方法）；
+     * 框架装配的 {@link DbAwareModelConfigProvider} 按 {@code llm.models} 配置供给。
+     * 返回清单调用方可直接持有，实现应返回不可变列表。
+     * </p>
+     *
+     * @param purposeType 用途类型
+     * @return 候选模型名列表（不可变；未配置/不支持＝空清单，不返回 null）
+     */
+    default java.util.List<String> listModelNames(String purposeType) {
+        return java.util.Collections.emptyList();
+    }
 }

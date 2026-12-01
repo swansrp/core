@@ -23,11 +23,16 @@ import org.springframework.boot.autoconfigure.AutoConfigureBefore;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.context.properties.bind.Bindable;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.annotation.Bean;
+import org.springframework.core.env.Environment;
 import org.springframework.util.StringUtils;
 
 import java.net.InetSocketAddress;
 import java.net.Proxy;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * 大模型默认装配（开箱即用，业务可覆盖）。
@@ -116,12 +121,21 @@ public class LlmDefaultAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(ModelConfigProvider.class)
-    public ModelConfigProvider defaultModelConfigProvider(ObjectProvider<SysConfigCacheService> sysConfigProvider) {
-        log.info("装配默认 ModelConfigProvider（数据库系统参数优先，回落 llm.* yaml；yaml baseUrl={}, modelName={}），业务未自定义时生效",
-                baseUrl, modelName);
+    public ModelConfigProvider defaultModelConfigProvider(ObjectProvider<SysConfigCacheService> sysConfigProvider,
+            Environment environment) {
+        // 候选模型清单（2026-12 页面级模型切换）：Binder 绑定＝yml 数组与逗号分隔两种形态都收
+        // （@Value 对 YAML 块数组不解析，方案口径是"按数组配"）；空/未配＝空清单＝功能未启用；
+        // 非空时第一项充当默认地板（llm.model-name 与 sys_config MODEL_NAME 都空白时的兜底）。
+        // bean 构造期固化，改了重启。🔴 对账面：本键不经 @Value 注入、代码里没有可扫的占位符，
+        // 显式登记在 LlmConfigTemplateCoverageTest.BINDER_READ_KEYS，模板叶子不许删
+        List<String> modelCandidates = Binder.get(environment)
+                .bind("llm.models", Bindable.listOf(String.class))
+                .orElse(Collections.emptyList());
+        log.info("装配默认 ModelConfigProvider（数据库系统参数优先，回落 llm.* yaml；yaml baseUrl={}, modelName={}，候选模型 {} 项），业务未自定义时生效",
+                baseUrl, modelName, modelCandidates.size());
         return new DbAwareModelConfigProvider(baseUrl, apiKey, modelName, timeoutSeconds,
                 visionBaseUrl, visionApiKey, visionModelName, visionTimeoutSeconds,
-                agentTimeoutSeconds, sysConfigProvider);
+                agentTimeoutSeconds, modelCandidates, sysConfigProvider);
     }
 
     /**

@@ -126,6 +126,14 @@ public class AgentSessionState implements Serializable {
     private String traceId;
 
     /**
+     * 对话库按 session 归一（棒1）：本 session 的通用历史对话记录 id
+     * （{@code AgentConversationService} 的 conversationId），null=尚未写入过对话库。
+     * 每次会话收口落对话时复用同一条对话（appendUser 传该 id 续写），同一 session 的
+     * 多轮问答在历史对话里是一条连续记录而非每次新建；对话被删/过期时收口自动回退新建并更新本字段
+     */
+    private String conversationId;
+
+    /**
      * LLM 流式实时内容（替换式：思考/应答阶段状态行+累积全文，每秒覆盖，与问数链 live 同口径）；
      * 区别于追加式事件流：不进事件列表不膨胀存储，轮询每次拿到的都是最新一帧；
      * 轮末思考全文另经【LLM 思考归档】LOG 事件留痕，终态时清空（前端不再展示）

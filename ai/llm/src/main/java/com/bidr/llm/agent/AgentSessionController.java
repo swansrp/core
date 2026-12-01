@@ -339,14 +339,20 @@ public class AgentSessionController {
      * 当前生效模型名（框架级通用能力；前端输入条展示「这次跑的是哪个模型」）。
      * <p>
      * 按 {@link DbAwareModelConfigProvider#PURPOSE_AGENT} 用途取**实际生效**值
-     * （sys_config 参数 → llm.* yaml → 默认配置逐级回落后的结果，不做二次猜测）。
+     * （sys_config 参数 → llm.* yaml → 候选清单第一项逐级回落后的结果，不做二次猜测）。
      * 提供者缺席或读值异常一律回空串：展示项不阻断页面。
+     * </p>
+     * <p>
+     * 候选清单（2026-12 页面级模型切换）：{@code listModelNames(AGENT)} 非空时才附加
+     * {@code "models"} 键（未配不带该键——前端兼容读 {@code .model} 不变），前端据此渲染
+     * 切换下拉；会话侧经 payload/resume 框架键 {@code modelName} 提交，白名单校验在装配点。
      * </p>
      */
     @ApiTrace(log = false)
     @GetMapping("/model")
     public Map<String, Object> modelName() {
         String model = "";
+        List<String> models = null;
         ModelConfigProvider provider = modelConfigProvider.getIfAvailable();
         if (provider != null) {
             try {
@@ -354,8 +360,18 @@ public class AgentSessionController {
             } catch (Exception e) {
                 model = "";
             }
+            try {
+                models = provider.listModelNames(DbAwareModelConfigProvider.PURPOSE_AGENT);
+            } catch (Exception e) {
+                models = null;
+            }
         }
-        return Collections.singletonMap("model", model == null ? "" : model);
+        Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("model", model == null ? "" : model);
+        if (models != null && !models.isEmpty()) {
+            result.put("models", models);
+        }
+        return result;
     }
 
     /**

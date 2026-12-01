@@ -6,6 +6,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.util.StringUtils;
 
+import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+import java.util.stream.Collectors;
+
 /**
  * 数据库优先的模型配置提供者：{@link LlmParam 系统参数}（sys_config）存在有效值时优先，
  * 否则回落应用配置 {@code llm.*}（yaml）。
@@ -46,6 +51,8 @@ public class DbAwareModelConfigProvider implements ModelConfigProvider {
     private final String yamlVisionModelName;
     private final long yamlVisionTimeoutSeconds;
     private final long yamlAgentTimeoutSeconds;
+    /** 候选模型清单（页面级模型切换白名单；已去空白/去空项/保序去重，不可变；空＝功能未启用） */
+    private final List<String> modelCandidates;
 
     /**
      * platform 可选依赖：服务不可用（未引入 core/platform）时 getIfAvailable 返回 null，全部回落 yaml
@@ -58,6 +65,18 @@ public class DbAwareModelConfigProvider implements ModelConfigProvider {
                                       String yamlVisionModelName, long yamlVisionTimeoutSeconds,
                                       long yamlAgentTimeoutSeconds,
                                       ObjectProvider<SysConfigCacheService> sysConfigProvider) {
+        this(yamlBaseUrl, yamlApiKey, yamlModelName, yamlTimeoutSeconds,
+                yamlVisionBaseUrl, yamlVisionApiKey, yamlVisionModelName, yamlVisionTimeoutSeconds,
+                yamlAgentTimeoutSeconds, null, sysConfigProvider);
+    }
+
+    public DbAwareModelConfigProvider(String yamlBaseUrl, String yamlApiKey, String yamlModelName,
+                                      long yamlTimeoutSeconds,
+                                      String yamlVisionBaseUrl, String yamlVisionApiKey,
+                                      String yamlVisionModelName, long yamlVisionTimeoutSeconds,
+                                      long yamlAgentTimeoutSeconds,
+                                      List<String> modelCandidates,
+                                      ObjectProvider<SysConfigCacheService> sysConfigProvider) {
         this.yamlBaseUrl = yamlBaseUrl;
         this.yamlApiKey = yamlApiKey;
         this.yamlModelName = yamlModelName;
@@ -67,7 +86,25 @@ public class DbAwareModelConfigProvider implements ModelConfigProvider {
         this.yamlVisionModelName = yamlVisionModelName;
         this.yamlVisionTimeoutSeconds = yamlVisionTimeoutSeconds;
         this.yamlAgentTimeoutSeconds = yamlAgentTimeoutSeconds;
+        this.modelCandidates = normalizeCandidates(modelCandidates);
         this.sysConfigProvider = sysConfigProvider;
+    }
+
+    /**
+     * 候选清单出厂归一：去空白、滤空项、保序去重，产出不可变列表——
+     * {@code llm.models} 经 {@code @Value} 逗号切分可能带空格（如 {@code m1, m2}），
+     * 带着空格进白名单会与请求侧 trim 后的值错配。null/空输入归一为空清单＝功能未启用
+     */
+    private static List<String> normalizeCandidates(List<String> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return Collections.unmodifiableList(raw.stream()
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(StringUtils::hasText)
+                .distinct()
+                .collect(Collectors.toList()));
     }
 
     @Override
@@ -119,8 +156,24 @@ public class DbAwareModelConfigProvider implements ModelConfigProvider {
                 return yamlVisionModelName;
             }
         }
+        // 取值链：sys_config MODEL_NAME → yaml → 候选清单第一项（默认地板，页面级切换的兜底可用模型）→ 空串
         String dbValue = dbValue(LlmParam.MODEL_NAME);
-        return StringUtils.hasText(dbValue) ? dbValue : yamlModelName;
+        if (StringUtils.hasText(dbValue)) {
+            return dbValue;
+        }
+        if (StringUtils.hasText(yamlModelName)) {
+            return yamlModelName;
+        }
+        return modelCandidates.isEmpty() ? "" : modelCandidates.get(0);
+    }
+
+    /** 候选模型清单：仅 AGENT 用途供给（页面级切换是 agent 会话链路能力），其余用途空清单 */
+    @Override
+    public List<String> listModelNames(String purposeType) {
+        if (!PURPOSE_AGENT.equals(purposeType)) {
+            return Collections.emptyList();
+        }
+        return modelCandidates;
     }
 
     @Override

@@ -51,6 +51,17 @@ public interface AutonomousAgentDefinition {
     }
 
     /**
+     * 是否启用会话线程语义（棒1，默认 true）：会话层在<b>每个 run 起跑前</b>读本 session 全部事件，
+     * 经 {@link SessionThreadReducer} 归约为对话主干（用户句＋模型答复＋askUser 问答对）垫入模型
+     * 上下文——追问在同一 session 内连续，模型看得见之前的问答。对话型 agent 保持默认即得该语义；
+     * <b>任务型 agent</b>（单指令产物的批处理形态，历史对话只会干扰本轮判断）灰度期显式覆写
+     * {@code false}＝现行为逐字节不变（会话层不读事件流、不归约、不透传主干）
+     */
+    default boolean threadContext() {
+        return true;
+    }
+
+    /**
      * 前端断开后的会话策略（默认 {@link DetachPolicy#STOP_ON_DETACH} 断开即停省 token，用户场景）；
      * 功能型任务（如配置/资产生成，刷新后需重连继续跟进）覆写为 {@link DetachPolicy#KEEP_RUNNING}
      */

@@ -74,6 +74,23 @@ public class AgentSessionContext {
     /** 终态续跑说明（一次性，首轮注入后即清）；普通会话恒 null＝零行为变化 */
     private final AtomicReference<String> continuationNote = new AtomicReference<>();
 
+    /**
+     * 会话对话主干（棒1「session 线程语义」）：本 session 历史事件经 {@code SessionThreadReducer}
+     * 归约出的对话主干（用户句＋模型答复＋askUser 问答对），由会话层在 run 起跑前挂上，
+     * {@code AbstractToolLoopAgent#start} 透传给 {@code ToolAgentRunner} 垫在 System 之后、
+     * 本轮 User 之前。threadContext()=false 的定义会话层不读不归约 ⇒ 恒为空列表＝现行为不变
+     */
+    private volatile List<dev.langchain4j.data.message.ChatMessage> threadTrunk = Collections.emptyList();
+
+    /** 会话对话主干（可空，null 归一为空列表；只读视图由 runner 拷贝使用） */
+    public List<dev.langchain4j.data.message.ChatMessage> getThreadTrunk() {
+        return threadTrunk;
+    }
+
+    public void setThreadTrunk(List<dev.langchain4j.data.message.ChatMessage> threadTrunk) {
+        this.threadTrunk = threadTrunk == null ? Collections.emptyList() : threadTrunk;
+    }
+
     public AgentSessionContext(AgentSessionState state, AgentSessionStore store, Map<String, Object> payload) {
         this(state, store, payload, null);
     }

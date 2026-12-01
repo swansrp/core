@@ -1,0 +1,222 @@
+package com.bidr.llm.agent.session;
+
+import com.bidr.llm.agent.session.AgentSessionThreadContextTest.CapturingModel;
+import com.bidr.llm.agent.session.AgentSessionThreadContextTest.ThreadedStubAgent;
+import com.bidr.llm.agent.conversation.AgentConversation;
+import com.bidr.llm.agent.conversation.AgentConversationMessage;
+import com.bidr.llm.agent.conversation.AgentConversationService;
+import org.junit.Test;
+import org.mockito.Mockito;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.util.StringUtils;
+
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
+
+/**
+ * Title: AgentSessionConversationNormalizationTest
+ * Description: 对话库按 session 归一钉桩（棒1#6，plain JUnit4 + Mockito 不起 Spring 容器）：
+ * <ul>
+ *     <li><b>归一续写</b>：同 session 两次收口（终态续跑）⇒ appendUser 复用同一 conversationId，
+ *         同一条对话里落两条问答对（2 user + 2 assistant）；</li>
+ *     <li><b>回退新建</b>：对话被删/过期后收口 ⇒ 自动新建并回写 state（下次继续归一到新对话）；</li>
+ *     <li><b>会话隔离</b>：不同 session ⇒ 不同 conversation。</li>
+ * </ul>
+ * 说明：AgentConversationService 的 Redis 存储介质以 map 后端替身替换（getConversation/appendUser
+ * 覆写），create-or-reuse 语义与真实现同构；被测单元是 {@code appendSessionConversation} 的
+ * 归一记账（传 state.conversationId 复用、新 id 回写落快照）
+ *
+ * @author Sharp
+ * @since 2026/12/01
+ */
+public class AgentSessionConversationNormalizationTest {
+
+    private static final String INSTRUCTION = "盘点上周巡检问题";
+
+    /** map 后端对话服务替身：记录每次 appendUser 传入的 conversationId（复用判据取数口） */
+    static class MapConversationService extends AgentConversationService {
+        final Map<String, AgentConversation> conversations = new ConcurrentHashMap<>();
+        /** 每次收口 appendUser 收到的 conversationId（null=首写） */
+        final List<String> receivedIds = new CopyOnWriteArrayList<>();
+
+        MapConversationService() {
+            super(Mockito.mock(ObjectProvider.class), Mockito.mock(ObjectProvider.class),
+                    Mockito.mock(ObjectProvider.class));
+        }
+
+        @Override
+        public synchronized String appendUser(String agentCode, String conversationId, String operator,
+                                              String content, Map<String, Object> ext) {
+            receivedIds.add(conversationId);
+            AgentConversation conversation = getConversation(conversationId);
+            if (conversation == null) {
+                conversation = new AgentConversation();
+                conversation.setConversationId(UUID.randomUUID().toString());
+                conversation.setAgentCode(StringUtils.hasText(agentCode) ? agentCode : null);
+                conversation.setOperator(StringUtils.hasText(operator) ? operator : "anonymous");
+                conversation.setTitle(content);
+                conversation.setCreateTime(System.currentTimeMillis());
+                conversations.put(conversation.getConversationId(), conversation);
+            }
+            AgentConversationMessage item = new AgentConversationMessage();
+            item.setRole("user");
+            item.setContent(content);
+            item.setStatus("done");
+            item.setTime(System.currentTimeMillis());
+            conversation.getMessages().add(item);
+            conversation.setUpdateTime(item.getTime());
+            return conversation.getConversationId();
+        }
+
+        @Override
+        public AgentConversation getConversation(String conversationId) {
+            if (!StringUtils.hasText(conversationId)) {
+                return null;
+            }
+            return conversations.get(conversationId);
+        }
+
+        @Override
+        public void linkSession(String sessionId, String conversationId) {
+            // 定位台账广播跳过（mocked ObjectProvider 的 iterator 默认返回 null，避免 NPE 干扰被测链）
+        }
+    }
+
+    /** 会话桩：落对话库钩子返回指令原文（appendSessionConversation 的触发前提） */
+    static class ConvStubAgent extends ThreadedStubAgent {
+        ConvStubAgent(CapturingModel model) {
+            super(model);
+        }
+
+        @Override
+        public String conversationQuestion(Map<String, Object> payload) {
+            return String.valueOf(payload.get("instruction"));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ObjectProvider<AgentConversationService> providerOf(MapConversationService conv) {
+        ObjectProvider<AgentConversationService> provider = Mockito.mock(ObjectProvider.class);
+        Mockito.when(provider.getIfAvailable()).thenReturn(conv);
+        return provider;
+    }
+
+    private static void waitStatus(InMemoryAgentSessionStore store, String sessionId,
+                                   String expected) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline) {
+            AgentSessionState current = store.getState(sessionId);
+            if (current != null && expected.equals(current.getStatus())) {
+                return;
+            }
+            Thread.sleep(20);
+        }
+        throw new AssertionError("状态未在超时内变为 " + expected);
+    }
+
+    private static Map<String, Object> payload() {
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("instruction", INSTRUCTION);
+        return payload;
+    }
+
+    private static int countByRole(AgentConversation conversation, String role) {
+        int n = 0;
+        for (AgentConversationMessage m : conversation.getMessages()) {
+            if (role.equals(m.getRole())) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    @Test
+    public void 同session两次收口归一同一对话() throws Exception {
+        InMemoryAgentSessionStore store = new InMemoryAgentSessionStore();
+        MapConversationService conv = new MapConversationService();
+        ConvStubAgent agent = new ConvStubAgent(new CapturingModel());
+        AgentSessionService service = new AgentSessionService(store,
+                Collections.singletonList(agent), providerOf(conv));
+
+        AgentSessionState state = service.start(agent.agentKey(), payload(), "alice");
+        waitStatus(store, state.getSessionId(), AgentSessionState.FINISHED);
+
+        // 首写：appendUser 收到 null（新建），新 id 回写 state 并落快照
+        String id1 = state.getConversationId();
+        assertNotNull(id1);
+        assertEquals(Collections.singletonList(null), conv.receivedIds);
+        assertEquals(id1, store.getState(state.getSessionId()).getConversationId());
+        AgentConversation conversation = conv.conversations.get(id1);
+        assertEquals("首条问答对落同一条对话", 1, countByRole(conversation, "user"));
+        assertEquals(1, countByRole(conversation, "assistant"));
+
+        // 终态续跑再收口：appendUser 收到既有 id（复用），同一条对话两条问答对
+        service.resume(state.getSessionId(), null);
+        waitStatus(store, state.getSessionId(), AgentSessionState.FINISHED);
+        assertEquals("第二次收口必须复用既有对话 id", 2, conv.receivedIds.size());
+        assertEquals(id1, conv.receivedIds.get(1));
+        assertEquals("归一不换线：state 仍是同一对话 id", id1, state.getConversationId());
+        assertEquals("同一条对话落两条问答对", 2, countByRole(conv.conversations.get(id1), "user"));
+        assertEquals(2, countByRole(conv.conversations.get(id1), "assistant"));
+    }
+
+    @Test
+    public void 对话被删后收口回退新建并回写state() throws Exception {
+        InMemoryAgentSessionStore store = new InMemoryAgentSessionStore();
+        MapConversationService conv = new MapConversationService();
+        ConvStubAgent agent = new ConvStubAgent(new CapturingModel());
+        AgentSessionService service = new AgentSessionService(store,
+                Collections.singletonList(agent), providerOf(conv));
+
+        AgentSessionState state = service.start(agent.agentKey(), payload(), "alice");
+        waitStatus(store, state.getSessionId(), AgentSessionState.FINISHED);
+        String id1 = state.getConversationId();
+        assertNotNull(id1);
+
+        // 对话过期/被删（TTL 先到同形态）：从存储里消失
+        conv.conversations.remove(id1);
+
+        service.resume(state.getSessionId(), null);
+        waitStatus(store, state.getSessionId(), AgentSessionState.FINISHED);
+
+        assertEquals("appendUser 仍先尝试既有 id", id1, conv.receivedIds.get(1));
+        String id2 = state.getConversationId();
+        assertNotNull("回退新建后 state 必须更新为新 id", id2);
+        assertNotEquals(id1, id2);
+        assertEquals("新 id 落快照（下次收口继续归一到新对话）", id2,
+                store.getState(state.getSessionId()).getConversationId());
+        assertEquals(1, countByRole(conv.conversations.get(id2), "user"));
+        assertEquals(1, countByRole(conv.conversations.get(id2), "assistant"));
+    }
+
+    @Test
+    public void 不同session落到不同对话() throws Exception {
+        InMemoryAgentSessionStore store = new InMemoryAgentSessionStore();
+        MapConversationService conv = new MapConversationService();
+        ConvStubAgent agent = new ConvStubAgent(new CapturingModel());
+        AgentSessionService service = new AgentSessionService(store,
+                Collections.singletonList(agent), providerOf(conv));
+
+        AgentSessionState s1 = service.start(agent.agentKey(), payload(), "alice");
+        waitStatus(store, s1.getSessionId(), AgentSessionState.FINISHED);
+        AgentSessionState s2 = service.start(agent.agentKey(), payload(), "alice");
+        waitStatus(store, s2.getSessionId(), AgentSessionState.FINISHED);
+
+        String id1 = s1.getConversationId();
+        String id2 = s2.getConversationId();
+        assertNotNull(id1);
+        assertNotNull(id2);
+        assertNotEquals("不同 session 不得归一到同一条对话", id1, id2);
+        assertEquals("第二次收口（新 session 首写）仍传 null", null, conv.receivedIds.get(1));
+        assertNotEquals(id1, conv.conversations.get(id2).getConversationId());
+    }
+}
