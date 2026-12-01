@@ -1,8 +1,9 @@
 package com.bidr.document.spi;
 
+import java.net.HttpURLConnection;
 import java.net.Proxy;
 import java.net.URI;
-import java.time.Duration;
+import java.net.URL;
 import java.util.function.Predicate;
 
 /**
@@ -84,37 +85,32 @@ public interface AgentHealthContributor {
     }
 
     /**
-     * 各腿共用的轻量 GET 探针（JDK HttpClient，超时 3s，零新依赖——与历史中央探活件同式）：
-     * {@code okStatus} 为可达判定（如 {@code s -> s == 200}）；{@code proxy} 非 null＝本次探测走该
-     * HTTP 代理（外网段底座直连恒 timeout 误报的场景，探测须与业务链同代理口径）；任意异常
-     * （连接拒绝/超时/URL 非法）＝ UNREACHABLE（异常简单名＋首段消息截 80 字符入原因）。
+     * 各腿共用的轻量 GET 探针（{@link HttpURLConnection}，纯 Java 8，连接/读取各 3s，零新依赖——与
+     * 历史中央探活件同式）：{@code okStatus} 为可达判定（如 {@code s -> s == 200}）；{@code proxy}
+     * 非 null＝本次探测走该 HTTP 代理（外网段底座直连恒 timeout 误报的场景，探测须与业务链同代理
+     * 口径）；任意异常（连接拒绝/超时/URL 非法）＝ UNREACHABLE（异常简单名＋首段消息截 80 字符入原因）。
+     * <p>⚠ 勿改回 {@code java.net.http.HttpClient}：那是 JDK11 API，本模块（tool/document）编译级别
+     * 为 1.8——JDK17 javac 的 {@code -source 8 -target 8} 不校验 API 面（CI 假绿），JDK8 工具链或
+     * {@code --release 8} 当场报「程序包 java.net.http 不存在」（2026-12-01 IDEA 编译实证）。
      */
     static HealthReport httpGet(String url, Proxy proxy, Predicate<Integer> okStatus) {
+        HttpURLConnection connection = null;
         try {
-            java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder(URI.create(url.trim()))
-                    .timeout(Duration.ofSeconds(3))
-                    .GET()
-                    .build();
-            java.net.http.HttpClient client = proxy != null
-                    ? java.net.http.HttpClient.newBuilder().proxy(new java.net.ProxySelector() {
-                        @Override
-                        public java.util.List<java.net.Proxy> select(URI uri) {
-                            return java.util.Collections.singletonList(proxy);
-                        }
-                        @Override
-                        public void connectFailed(URI uri, java.net.SocketAddress sa, java.io.IOException ioe) {
-                        }
-                    }).build()
-                    : java.net.http.HttpClient.newHttpClient();
-            java.net.http.HttpResponse<Void> response = client
-                    .send(request, java.net.http.HttpResponse.BodyHandlers.discarding());
-            int code = response.statusCode();
+            URL target = URI.create(url.trim()).toURL();
+            connection = (HttpURLConnection) (proxy != null
+                    ? target.openConnection(proxy)
+                    : target.openConnection());
+            connection.setRequestMethod("GET");
+            connection.setConnectTimeout(3000);
+            connection.setReadTimeout(3000);
+            int code = connection.getResponseCode();
             return okStatus.test(code) ? HealthReport.reachable() : HealthReport.unreachable("HTTP " + code);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return HealthReport.unreachable(reasonOf(e));
         } catch (Exception e) {
             return HealthReport.unreachable(reasonOf(e));
+        } finally {
+            if (connection != null) {
+                connection.disconnect();
+            }
         }
     }
 
