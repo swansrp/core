@@ -275,17 +275,19 @@ public class AgentSessionService {
     /** 起 run 线程（直起与「建后未起跑」resume 补起共用一处，避免两套线程装配漂移） */
     private void launch(AutonomousAgentDefinition definition, AgentSessionState state,
                         Map<String, Object> payload) {
-        launch(definition, state, payload, null);
+        launch(definition, state, payload, null, null);
     }
 
     /**
      * 起 run 线程（可带续跑说明）：{@code continuationNote} 非空时交给上下文，引擎在首轮循环头
      * 作为一条用户消息注入（「上次被中断，从中断处继续」），与业务提示词组装解耦——
      * 业务定义不需要认识「续跑」概念。
+     * <p>{@code turnQuestion}＝本轮真实用户输入（终态续跑＝guidance/续跑说明）：只用于事件流展示
+     * 与历史对话落库，不改业务 payload 快照（各 agent 的 start 语义零改动）。</p>
      */
     private void launch(AutonomousAgentDefinition definition, AgentSessionState state,
-                        Map<String, Object> payload, String continuationNote) {
-        Thread thread = new Thread(() -> runSession(definition, state, payload, continuationNote),
+                        Map<String, Object> payload, String continuationNote, String turnQuestion) {
+        Thread thread = new Thread(() -> runSession(definition, state, payload, continuationNote, turnQuestion),
                 "agent-session-" + state.getSessionId());
         runThreads.put(state.getSessionId(), thread);
         thread.start();
@@ -366,6 +368,9 @@ public class AgentSessionService {
             }
             // run 线程尚未创建：此快照是唯一写者，直接落 RUNNING 后起跑
             deferred.state().setStatus(AgentSessionState.RUNNING);
+            // 全程计时从「真正起跑」打戳：暂存会话可能放置很久才发（挂素材/待料），
+            // startedAt 若沿用建会话时刻，结论卡「全程」会把空闲算进去（2026-12-02 实证 34 分钟）
+            deferred.state().setStartedAt(System.currentTimeMillis());
             deferred.state().setHeartbeat(System.currentTimeMillis());
             store.saveState(deferred.state());
             if (streamHub != null) {
@@ -421,6 +426,9 @@ public class AgentSessionService {
         applyResumeModelOverride(state, payloadPatch);
         state.setStatus(AgentSessionState.RUNNING);
         state.setEndedAt(null);
+        // 全程计时复位到本次续跑起跑：终态续跑是新的一次 run，若沿用初建时刻，
+        // 上午失败→下午再发会被算成「全程 34 分钟」（2026-12-02 实证）
+        state.setStartedAt(System.currentTimeMillis());
         state.setError(null);
         state.setSummary(null);
         state.setLive(null);
@@ -437,10 +445,13 @@ public class AgentSessionService {
         boolean finishedRun = AgentSessionState.FINISHED.equals(status);
         String resumedText = guidance == null || guidance.trim().isEmpty()
                 ? (finishedRun ? "继续加工既有成果" : "继续完成剩余工作") : guidance;
+        // 事件照发（审计与「续跑指令应入事件流」契约，见 AgentSessionStartPausedTest），
+        // 但前端不再把它渲染成状态条（2026-12-02 用户口径「会话已恢复，继续执行 没必要显示」）——
+        // 本轮真实输入已由 RUN_START 的用户气泡承载，这行只是状态标记、不含新信息，见 events.ts STATUS_TYPES
         emitAndPublish(sessionId, AgentEvent.RESUMED, resumedText);
         log.info("会话终态续跑: session={} 上轮状态={} 原因={}", sessionId, status,
                 previousError == null ? "-" : previousError);
-        launch(definition, state, payload, continuationNote(status, previousError, guidance));
+        launch(definition, state, payload, continuationNote(status, previousError, guidance), resumedText);
     }
 
     /**
@@ -622,24 +633,45 @@ public class AgentSessionService {
             store.touchView(sessionId);
         }
         // 失联判定取"快照 heartbeat 与独立存活键"较大者：心跳线程只写轻键，不再回写状态快照
-        long aliveAt = Math.max(state.getHeartbeat(), store.runTime(sessionId));
-        if (!state.isTerminal() && System.currentTimeMillis() - aliveAt > ORPHAN_HEARTBEAT_MILLIS) {
-            log.warn("agent 会话心跳超时判定失联, sessionId={}, agentKey={}", sessionId, state.getAgentKey());
-            state.setStatus(AgentSessionState.STOPPED);
-            state.setEndedAt(System.currentTimeMillis());
-            state.setError("执行实例失联，可重新发起继续");
-            // 失联同属终态：阶段/计划 running 段一并收口，避免查询侧看到永久转圈
-            finalizeStages(state, AgentSessionState.STOPPED, state.getError());
-            finalizePlan(state, AgentSessionState.STOPPED);
-            store.saveState(state);
-            emitAndPublish(sessionId, AgentEvent.STOPPED, state.getError());
-            store.clearControls(sessionId);
-            // HTTP 线程改写的终态同样收口 SSE 连接（done 帧后关流，前端回落轮询不会挂死）
-            if (streamHub != null) {
-                streamHub.publishDone(state);
-            }
-        }
+        convergeOrphanLost(state, true);
         return state;
+    }
+
+    /**
+     * 失联收敛（查询侧一把尺，status 与 activeSessions 共用）：非终态且心跳/存活键双超阈值
+     * ＝执行实例已宕（进程被杀/重启/部署中断），就地改写 STOPPED 并落终态。
+     *
+     * <p>为什么 {@code activeSessions} 也要收敛：僵尸 RUNNING 若原样返回，前端「在途找回」会重挂一个
+     * 根本没有执行体的会话——先显示永久转圈、再被下一次 status 判成「执行实例失联」，还带着从建会话
+     * 起算的虚高「全程」（2026-12-02 用户实证 2 小时 5 分的空壳结论卡，明确不要这种）。</p>
+     *
+     * @param closeSse 是否顺带收口该会话的 SSE 连接（status 路径要，列表路径不逐个关流）
+     * @return 本次是否发生了失联改写
+     */
+    private boolean convergeOrphanLost(AgentSessionState state, boolean closeSse) {
+        if (state == null || state.isTerminal()) {
+            return false;
+        }
+        String sessionId = state.getSessionId();
+        long aliveAt = Math.max(state.getHeartbeat(), store.runTime(sessionId));
+        if (System.currentTimeMillis() - aliveAt <= ORPHAN_HEARTBEAT_MILLIS) {
+            return false;
+        }
+        log.warn("agent 会话心跳超时判定失联, sessionId={}, agentKey={}", sessionId, state.getAgentKey());
+        state.setStatus(AgentSessionState.STOPPED);
+        state.setEndedAt(System.currentTimeMillis());
+        state.setError("执行实例失联，可重新发起继续");
+        // 失联同属终态：阶段/计划 running 段一并收口，避免查询侧看到永久转圈
+        finalizeStages(state, AgentSessionState.STOPPED, state.getError());
+        finalizePlan(state, AgentSessionState.STOPPED);
+        store.saveState(state);
+        emitAndPublish(sessionId, AgentEvent.STOPPED, state.getError());
+        store.clearControls(sessionId);
+        // HTTP 线程改写的终态同样收口 SSE 连接（done 帧后关流，前端回落轮询不会挂死）
+        if (closeSse && streamHub != null) {
+            streamHub.publishDone(state);
+        }
+        return true;
     }
 
     /** 事件流增量读取（seq 大于 sinceSeq） */
@@ -685,7 +717,13 @@ public class AgentSessionService {
         List<AgentSessionState> result = new ArrayList<>();
         for (String sessionId : store.listSessionIds()) {
             AgentSessionState state = store.getState(sessionId);
-            if (state == null || state.isTerminal()) {
+            if (state == null) {
+                continue;
+            }
+            // 先失联收敛：执行实例已宕的会话就地终态化，随即被下面的 isTerminal 过滤掉——
+            // 前端「在途找回」只会重挂真正在跑的会话，不再重挂空壳（见 convergeOrphanLost 注释）
+            convergeOrphanLost(state, false);
+            if (state.isTerminal()) {
                 continue;
             }
             if (!op.equals(state.getOperator())) {
@@ -704,11 +742,11 @@ public class AgentSessionService {
 
     private void runSession(AutonomousAgentDefinition definition, AgentSessionState state,
                             Map<String, Object> payload) {
-        runSession(definition, state, payload, null);
+        runSession(definition, state, payload, null, null);
     }
 
     private void runSession(AutonomousAgentDefinition definition, AgentSessionState state,
-                            Map<String, Object> payload, String continuationNote) {
+                            Map<String, Object> payload, String continuationNote, String turnQuestion) {
         String sessionId = state.getSessionId();
         AgentSessionContext ctx = new AgentSessionContext(state, store, payload, streamHub);
         ctx.setContinuationNote(continuationNote);
@@ -729,7 +767,9 @@ public class AgentSessionService {
         }
         Map<String, Object> startPayload = new HashMap<>();
         startPayload.put("agentKey", state.getAgentKey());
-        startPayload.put("payload", payload);
+        // 事件流/对话主干里的「本轮用户输入」：终态续跑替换成本轮真实输入（turnQuestion），
+        // 否则会拿 payload 里的首问快照再垫一遍（2026-12-02 实证：同一问题在续跑轮重复出现）
+        startPayload.put("payload", runStartPayload(payload, turnQuestion));
         emitAndPublish(sessionId, AgentEvent.RUN_START, startPayload);
         ScheduledFuture<?> heartbeat = heartbeatExecutor.scheduleAtFixedRate(
                 () -> refreshHeartbeat(state, definition), HEARTBEAT_SECONDS, HEARTBEAT_SECONDS, TimeUnit.SECONDS);
@@ -810,10 +850,24 @@ public class AgentSessionService {
             } catch (Exception e) {
                 log.warn("agent 会话收口回调失败, agent={}, error={}", definition.agentKey(), e.getMessage());
             }
-            appendSessionConversation(definition, state, payload);
+            appendSessionConversation(definition, state, payload, turnQuestion);
         } finally {
             runThreads.remove(sessionId);
         }
+    }
+
+    /**
+     * RUN_START 事件里的运行参数：{@code turnQuestion} 非空（终态续跑）时浅拷贝并替换
+     * {@code instruction} 为「本轮真实输入」，只影响事件流/对话主干/历史落库；业务 payload
+     * 快照不动（各 agent 的 start 语义与续跑说明注入链零改动）。空白＝首轮/普通恢复，原样返回。
+     */
+    private static Map<String, Object> runStartPayload(Map<String, Object> payload, String turnQuestion) {
+        if (turnQuestion == null || turnQuestion.trim().isEmpty()) {
+            return payload;
+        }
+        Map<String, Object> copy = new HashMap<>(payload == null ? Collections.emptyMap() : payload);
+        copy.put("instruction", turnQuestion.trim());
+        return copy;
     }
 
     /**
@@ -828,7 +882,7 @@ public class AgentSessionService {
      * 的调用不经本方法，不受影响。对话是辅助链路，异常只记日志不影响会话状态
      */
     private void appendSessionConversation(AutonomousAgentDefinition definition, AgentSessionState state,
-                                           Map<String, Object> payload) {
+                                           Map<String, Object> payload, String turnQuestion) {
         AgentConversationService conversationService = conversationProvider.getIfAvailable();
         if (conversationService == null) {
             return;
@@ -842,6 +896,11 @@ public class AgentSessionService {
         }
         if (question == null || question.trim().isEmpty()) {
             return;
+        }
+        // 终态续跑：定义给的问题仍是首问快照（payload 未变），本轮实际输入以 turnQuestion 为准，
+        // 否则同一问题会在历史对话里重复追加（2026-12-02 实证 09:24/09:58 两条同文）
+        if (turnQuestion != null && !turnQuestion.trim().isEmpty()) {
+            question = turnQuestion;
         }
         try {
             String previousId = state.getConversationId();
