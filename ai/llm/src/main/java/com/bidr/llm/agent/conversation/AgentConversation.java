@@ -8,7 +8,7 @@ import java.util.List;
 /**
  * Title: AgentConversation
  * Description: agent 通用历史对话（自 ChatBiConversation 上提，业务零绑定）——
- * Redis 按访问人隔离存储，保留天数经 {@link AgentConversationRetentionProvider} SPI 注入（缺省 10 天）。
+ * Redis 按访问人隔离存储，保留天数经 {@link AgentConversationRetentionProvider} SPI 注入（缺省 30 天）。
  * 对话归属统一注册中心的 agentCode（flow:{flowKey} / 自主 agentKey / {namespace}:{code}），
  * 历史列表可跨 agent 聚合展示、按 agentCode 过滤。列表视图不带 messages（前端按需走详情）。
  *

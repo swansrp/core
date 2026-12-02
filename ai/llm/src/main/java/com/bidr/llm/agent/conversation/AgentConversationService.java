@@ -2,8 +2,10 @@ package com.bidr.llm.agent.conversation;
 
 import com.bidr.platform.redis.service.RedisService;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.langchain4j.model.chat.ChatModel;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -48,9 +50,10 @@ public class AgentConversationService {
     private static final String DEFAULT_OPERATOR = "anonymous";
 
     /**
-     * 保留天数 SPI 缺失/非法时的回落值
+     * 保留天数 SPI 缺失/非法时的回落值（2026-12-02 用户拍板 10 → 30：历史对话只保留过去 30 天；
+     * 宿主仍可用 {@link AgentConversationRetentionProvider} 覆盖本默认值）
      */
-    private static final int DEFAULT_RETENTION_DAYS = 10;
+    private static final int DEFAULT_RETENTION_DAYS = 30;
 
     /**
      * 对话正文 key 前缀：llm:agent:conversation:{conversationId}
@@ -70,6 +73,20 @@ public class AgentConversationService {
     private final ObjectProvider<AgentConversationLinkSink> linkProvider;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
+
+    /**
+     * 首轮标题摘要用的同步模型通道（字段注入，不改构造器签名——既有装配与单测零感知）：
+     * bean 缺席/调用失败一律静默，标题始终是「首问截断」，摘要只是锦上添花。
+     */
+    @Autowired(required = false)
+    private ObjectProvider<ChatModel> titleModelProvider;
+
+    /** 标题摘要引导词（通用文案，不含任何业务语义） */
+    private static final String TITLE_PROMPT = "请为下面这轮问答起一个简短标题：不超过12个字，"
+            + "概括主题而不是复述问题；直接输出标题本身（不要引号、书名号、序号或「标题：」之类前缀）。\n";
+
+    /** 摘要线程池外的守护线程命名前缀（一次一轮，量小，无需池化） */
+    private static final String TITLE_THREAD_PREFIX = "conversation-title-";
 
     public AgentConversationService(ObjectProvider<RedisService> redisProvider,
                                     ObjectProvider<AgentConversationRetentionProvider> retentionProvider,
@@ -113,7 +130,97 @@ public class AgentConversationService {
         }
         AgentConversationMessage item = message("assistant", content, status, ext);
         append(conversation, item);
+        // 首轮成功收口后异步概括短标题（旁路增强，不在这个同步方法里调模型）
+        maybeScheduleTitleSummary(conversation, item);
         return item.getMessageId();
+    }
+
+    /**
+     * 首轮标题摘要调度（2026-12-02 用户口径「总结问答内容生成标题」进框架）：
+     * 仅当本次回复是<b>成功收口</b>且标题仍是建对话时写入的「首问截断」默认值（＝尚未概括过）
+     * 才起守护线程生成一次，之后标题稳定不随每轮漂移；模型通道缺席/调用失败一律静默
+     * ——首问截断永远是兜底，摘要只是锦上添花。
+     */
+    private void maybeScheduleTitleSummary(AgentConversation conversation, AgentConversationMessage reply) {
+        if (conversation == null || !StringUtils.hasText(conversation.getConversationId())
+                || reply == null || !"done".equals(reply.getStatus())) {
+            return;
+        }
+        List<AgentConversationMessage> messages = conversation.getMessages();
+        if (messages == null || messages.size() < 2) {
+            return;
+        }
+        String question = firstContentByRole(messages, "user");
+        if (question == null || !isDefaultTitle(conversation.getTitle(), question)) {
+            return;
+        }
+        String answer = StringUtils.hasText(reply.getContent()) ? reply.getContent().trim() : null;
+        if (answer == null) {
+            return;
+        }
+        // 模型通道缺席（单测/未装配 LLM 的宿主）＝不起线程，直接保留首问截断标题
+        if (titleModelProvider == null || titleModelProvider.getIfAvailable() == null) {
+            return;
+        }
+        String conversationId = conversation.getConversationId();
+        Thread worker = new Thread(() -> summarizeTitle(conversationId, question, answer),
+                TITLE_THREAD_PREFIX + conversationId);
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    /** 调模型概括标题并回写；任何异常只记 info（标题是装饰面，不阻断、不进告警射程） */
+    private void summarizeTitle(String conversationId, String question, String answer) {
+        try {
+            ChatModel model = titleModelProvider == null ? null : titleModelProvider.getIfAvailable();
+            if (model == null) {
+                return;
+            }
+            String title = cleanTitle(model.chat(TITLE_PROMPT
+                    + "问：" + clip(question, 300) + "\n答：" + clip(answer, 500)));
+            if (title != null) {
+                updateTitle(conversationId, title);
+                log.info("历史对话标题已生成: conversationId={}, title={}", conversationId, title);
+            }
+        } catch (Exception e) {
+            log.info("历史对话标题生成失败（保留首问截断标题）: conversationId={}, error={}",
+                    conversationId, e.getMessage());
+        }
+    }
+
+    /** 取指定角色的首条非空正文（问题句只认第一问，标题讲的是会话主题而非最新一轮） */
+    private static String firstContentByRole(List<AgentConversationMessage> messages, String role) {
+        for (AgentConversationMessage item : messages) {
+            if (role.equals(item.getRole()) && StringUtils.hasText(item.getContent())) {
+                return item.getContent().trim();
+            }
+        }
+        return null;
+    }
+
+    /** 标题是否仍是建对话时的默认值（首问截断，口径同 {@link #truncate}；故为本实例方法而非静态） */
+    private boolean isDefaultTitle(String title, String question) {
+        return title != null && title.equals(truncate(question));
+    }
+
+    /** 单行化并截断（进提示词的问答文本用） */
+    private static String clip(String text, int max) {
+        String one = text == null ? "" : text.replaceAll("\\s+", " ").trim();
+        return one.length() <= max ? one : one.substring(0, max);
+    }
+
+    /** 模型输出清洗：取首行、剥包裹符号、限 24 字；清洗后为空返回 null（不改标题） */
+    private static String cleanTitle(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return null;
+        }
+        String first = raw.trim().split("\\r?\\n", 2)[0].trim();
+        first = first.replaceAll("^[\\s\"'“”‘’《》#*\\-[\\]]+", "")
+                .replaceAll("[\\s\"'“”‘’《》。#*\\-\\[\\]]+$", "");
+        if (!StringUtils.hasText(first)) {
+            return null;
+        }
+        return first.length() <= 24 ? first : first.substring(0, 24);
     }
 
     /**
@@ -134,6 +241,23 @@ public class AgentConversationService {
                         sink.getClass().getSimpleName(), sessionId, e.getMessage());
             }
         }
+    }
+
+    /**
+     * 重写对话标题（2026-12-02 标题摘要链路）：只改标题并续期，不动消息、不改归属。
+     * 对话不存在/标题空白＝no-op（过期对话不重建，避免凭空造出无提问的对话）。
+     * <p>调用方负责决定「何时重写」（首轮问答收口后异步生成一次；业务侧失败静默回退首问截断）。</p>
+     */
+    public synchronized void updateTitle(String conversationId, String title) {
+        if (!StringUtils.hasText(conversationId) || !StringUtils.hasText(title)) {
+            return;
+        }
+        AgentConversation conversation = getConversation(conversationId);
+        if (conversation == null) {
+            return;
+        }
+        conversation.setTitle(title.trim());
+        save(conversation);
     }
 
     /**

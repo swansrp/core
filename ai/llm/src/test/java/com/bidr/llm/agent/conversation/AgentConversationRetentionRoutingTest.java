@@ -14,7 +14,7 @@ import java.util.stream.Stream;
  * Title: AgentConversationRetentionRoutingTest
  * Description: 保留天数「认领制」路由契约测试（2026-11-27，台账 InkHub #79）。钉六件事：
  * ① @Order 次序在前且认领该 agentCode 的实现赢；② 认领外让位 catch-all；
- * ③ 认领者天数非法/读参抛错让位下一认领者；④ 无人认领与无实现回落默认 10 天；
+ * ③ 认领者天数非法/读参抛错让位下一认领者；④ 无人认领与无实现回落默认 30 天；
  * ⑤ save 落盘 TTL 确按路由值（Redis set 的 seconds 实证）；⑥ null agentCode 走 catch-all 不炸。
  * 全程 mock，不连 Redis。背景＝getIfAvailable 双实现歧义曾把对话保存整个打死。
  *
@@ -110,23 +110,23 @@ public class AgentConversationRetentionRoutingTest {
     }
 
     @Test
-    public void 无人认领回落默认十天() {
+    public void 无人认领回落默认三十天() {
         RedisService redis = Mockito.mock(RedisService.class);
         AgentConversationService service = service(redis,
                 new FakeRetention(code -> false, 365, false),
                 new FakeRetention(code -> false, 15, false));
 
         service.appendUser("anything", null, "u1", "提问", null);
-        Assert.assertEquals("无人认领＝框架默认 10 天", 10 * 24 * 3600, capturedTtlSeconds(redis));
+        Assert.assertEquals("无人认领＝框架默认 30 天", 30 * 24 * 3600, capturedTtlSeconds(redis));
     }
 
     @Test
-    public void 无任何实现回落默认十天() {
+    public void 无任何实现回落默认三十天() {
         RedisService redis = Mockito.mock(RedisService.class);
         AgentConversationService service = service(redis);
 
         service.appendUser("flow:ask", null, "u1", "提问", null);
-        Assert.assertEquals("SPI 缺席＝框架默认 10 天", 10 * 24 * 3600, capturedTtlSeconds(redis));
+        Assert.assertEquals("SPI 缺席＝框架默认 30 天", 30 * 24 * 3600, capturedTtlSeconds(redis));
     }
 
     @Test

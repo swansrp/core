@@ -3,7 +3,7 @@ package com.bidr.llm.agent.conversation;
 /**
  * Title: AgentConversationRetentionProvider
  * Description: 对话保留天数 SPI（同 {@link com.bidr.llm.flow.FlowTraceRetentionProvider} 口径）——
- * 业务方按自己的系统参数注入（如 chatbi 的保存天数参数），无实现回落默认 10 天。
+ * 业务方按自己的系统参数注入（如 chatbi 的保存天数参数），无实现回落默认 30 天。
  *
  * <p>🔴 多实现按「认领制」路由（2026-11-27，台账 InkHub #79 教训）：同一运行时可能多个实现并存
  * （inkhub 业务全局窗口实现与 insight 问数实现就撞过）——存储服务按 @Order 次序取第一个
