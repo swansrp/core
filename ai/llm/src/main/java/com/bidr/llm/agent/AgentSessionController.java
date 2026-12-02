@@ -637,12 +637,16 @@ public class AgentSessionController {
      * 会话整体评价（AgentChat 结论区点赞/点踩；空=取消）：经 skill 评价底座入库，
      * ratingId=sessionId 同会话重复评价覆盖，ext 携 agentKey 与会话 subject 业务标识供运营统计筛选。
      * 读取回显走 {@code GET /rating/detail}（ratingId 即 sessionId）
+     * <p>2026-12-02 每轮评价：请求携 {@code runIndex} 时 ratingId 改 {@code sessionId:runIndex}（按轮覆盖），
+     * 不携＝会话级原口径（旧客户端零变化）。</p>
      */
     @PostMapping("/session/{sessionId}/rate")
     public void rate(@PathVariable("sessionId") String sessionId, @RequestBody SessionRateReq req) {
         AgentSessionState state = agentSessionService.status(sessionId);
         String rating = req == null || req.getRating() == null ? "" : req.getRating().trim();
-        String ratingId = state.getSessionId();
+        Integer runIndex = req == null ? null : req.getRunIndex();
+        String ratingId = runIndex == null || runIndex <= 0
+                ? state.getSessionId() : state.getSessionId() + ":" + runIndex;
         if (rating.isEmpty()) {
             skillRatingService.remove(state.getSkillCode(), ratingId);
             return;
@@ -1158,11 +1162,14 @@ public class AgentSessionController {
     @Data
     public static class SessionRateReq {
 
-        /** 评价：like-点赞 / dislike-点踩 / 空-取消 */
+        /** 评价：like-点赞 / dislike-点踩 / 空=取消 */
         private String rating;
 
         /** 反馈文本（dislike 时收集原因，存 ext） */
         private String feedback;
+
+        /** 轮次序号（1 起；非空＝按轮评价 ratingId=sessionId:runIndex，缺省＝会话级覆盖） */
+        private Integer runIndex;
     }
 
     /**
