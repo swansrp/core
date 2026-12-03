@@ -36,7 +36,6 @@
         <module>auth/identity-mirror</module>
         <module>comm/sms</module>
         <module>comm/mqtt</module>
-        <module>store/neo4j</module>
         <module>auth/admin</module>
         <module>store/oss</module>
         <module>store/blob</module>
@@ -152,6 +151,19 @@
                      agent-capability 的 OpenHands 沙箱腿按 my.agent.sandbox.provider 属性互斥退避 -->
                 <module>ai/sandbox-cube</module>
                 <module>lowcode/insight</module>
+            </modules>
+        </profile>
+
+        <!-- neo4j 17 区:store/neo4j 依赖 neo4j-java-driver 5.28.15(Java17 字节码 v61),
+             JDK8 工具链 javac 读不了 classfile(v61), 与 ai17 同款按 JDK 条件门控(2026-12-03)。
+             JDK8 项目默认 reactor 不含该模块; JDK17 工具链自动进 reactor -->
+        <profile>
+            <id>neo4j17</id>
+            <activation>
+                <jdk>[17,)</jdk>
+            </activation>
+            <modules>
+                <module>store/neo4j</module>
             </modules>
         </profile>
 
