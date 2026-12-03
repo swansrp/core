@@ -1,6 +1,8 @@
 package com.bidr.authorization.controller.admin;
 
 import com.baomidou.mybatisplus.core.toolkit.support.SFunction;
+import com.bidr.authorization.annotation.auth.Auth;
+import com.bidr.authorization.annotation.auth.AuthAdmin;
 import com.bidr.authorization.dao.entity.AcRole;
 import com.bidr.authorization.dao.entity.AcUser;
 import com.bidr.authorization.dao.entity.AcUserRole;
@@ -19,6 +21,7 @@ import org.springframework.web.bind.annotation.RestController;
  * @author Sharp
  * @since 2023/05/09 16:59
  */
+@Auth(AuthAdmin.class)
 @Api(tags = "系统管理 - 角色-人员 - 绑定管理")
 @RestController("AdminRoleUserBindController")
 @RequestMapping(value = "/web/admin/role/user")
