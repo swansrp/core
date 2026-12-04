@@ -1,8 +1,8 @@
 package com.bidr.llm.document;
 
 import com.bidr.document.DocumentAutoConfiguration;
+import com.bidr.document.DocumentProcessor;
 import com.bidr.document.VisionTranscriber;
-import com.bidr.document.builtin.NoopVisionTranscriber;
 import com.bidr.llm.config.LlmDefaultAutoConfiguration;
 import com.bidr.llm.config.LlmDocumentToolsAutoConfiguration;
 import org.junit.Test;
@@ -10,7 +10,6 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.Assert.assertThrows;
 
 /**
  * Title: LlmVisionTranscriberAssemblyTest
@@ -41,9 +40,9 @@ public class LlmVisionTranscriberAssemblyTest {
     private final ApplicationContextRunner documentOnlyRunner = new ApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(DocumentAutoConfiguration.class));
 
-    /** llm 在场：真身先装、占位让位（@AutoConfigureBefore 顺序防线），read_file 工具齐装 */
+    /** llm 在场：真身是唯一 VisionTranscriber Bean，read_file 工具齐装 */
     @Test
-    public void llm在场_视觉腿装真身占位让位() {
+    public void llm在场_视觉腿装真身() {
         bothRunner.run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(context).hasSingleBean(VisionTranscriber.class);
@@ -52,20 +51,13 @@ public class LlmVisionTranscriberAssemblyTest {
         });
     }
 
-    /** llm 缺席：占位兜底，被调即抛带操作指引的 IllegalStateException（历史文案原文） */
+    /** llm 缺席：不提供 VisionTranscriber Bean；DocumentProcessor 构造时内部回落 Noop 占位 */
     @Test
-    public void llm缺席_占位兜底被调即抛指引() {
+    public void llm缺席_不注册视觉转录Bean_处理器内部兜底() {
         documentOnlyRunner.run(context -> {
             assertThat(context).hasNotFailed();
-            assertThat(context).hasSingleBean(VisionTranscriber.class);
-            assertThat(context.getBean(VisionTranscriber.class)).isInstanceOf(NoopVisionTranscriber.class);
-            VisionTranscriber transcriber = context.getBean(VisionTranscriber.class);
-            IllegalStateException ex = assertThrows(IllegalStateException.class,
-                    () -> transcriber.transcribe(new byte[]{1}, "image/png", null));
-            assertThat(ex.getMessage())
-                    .startsWith("扫描件/图片解析需要多模态（视觉）模型")
-                    .contains("VisionConfigProvider")
-                    .contains("llm.vision.*");
+            assertThat(context).doesNotHaveBean(VisionTranscriber.class);
+            assertThat(context).hasSingleBean(DocumentProcessor.class);
         });
     }
 }

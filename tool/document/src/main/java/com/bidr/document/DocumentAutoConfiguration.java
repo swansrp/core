@@ -3,7 +3,6 @@ package com.bidr.document;
 import com.bidr.document.builtin.MineruAsyncTranscribeLeg;
 import com.bidr.document.builtin.MineruHealthContributor;
 import com.bidr.document.builtin.MineruTranscribeLeg;
-import com.bidr.document.builtin.NoopVisionTranscriber;
 import com.bidr.document.spi.ArtifactStep;
 import com.bidr.document.spi.ConvertStep;
 import com.bidr.document.spi.EnrichStep;
@@ -70,20 +69,6 @@ public class DocumentAutoConfiguration {
                 enrichSteps.orderedStream().collect(Collectors.toList()),
                 artifactStep.getIfUnique(),
                 intakeStep.getIfUnique());
-    }
-
-    /**
-     * 多模态转录口<b>占位 Bean</b>（C′ 迁移，2026-11-07）：lc4j 1.x 全家 Java17 字节码，本模块
-     * 留 JDK8 故零 langchain4j 依赖——真实现体在 ai/llm（{@code LlmVisionTranscriber}，
-     * 同 SPI 经 {@code @ConditionalOnMissingBean} 注册）。llm 在场时其自动配置先评估
-     * （llm 侧 {@code @AutoConfigureBefore(本类)}）、真身先装，本占位让位；缺席时本占位兜底
-     * ＝扫描页/图片被调即抛带操作指引的 {@link IllegalStateException}（🔴 不许静默出空 md）。
-     * 业务注册自己的 {@link VisionTranscriber} Bean 同样让位本占位。
-     */
-    @Bean
-    @ConditionalOnMissingBean(VisionTranscriber.class)
-    public VisionTranscriber noopVisionTranscriber() {
-        return new NoopVisionTranscriber();
     }
 
     /**
