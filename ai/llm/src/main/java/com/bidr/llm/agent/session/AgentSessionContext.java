@@ -435,7 +435,11 @@ public class AgentSessionContext {
         }
     }
 
-    /** 阶段开始（running 打戳）；未声明的 key 忽略并记日志 */
+    /**
+     * 阶段开始（running 打戳）；未声明的 key 忽略并记日志。
+     * <p>对<b>已在 running</b> 的段重复调用＝只刷文案、不重置计时基线（等价 {@link #stageDetail}），
+     * 长阶段用 stageStart 刷进度也不会把 elapsed 打回零；从终态重新起跑才重新打戳
+     */
     public void stageStart(String key, String detail) {
         updateStage(key, AgentStage.RUNNING, detail, true);
     }
@@ -481,9 +485,12 @@ public class AgentSessionContext {
             log.warn("阶段上报未命中声明清单, sessionId={}, key={}", state.getSessionId(), key);
             return;
         }
+        // 同一 running 段重复 stageStart ＝ 进度刷新（消费方既有写法），保留原计时基线：
+        // 重置会把阶段条的 elapsed/预计剩余反复归零；终态段重新起跑（重试/续跑）才重新打戳
+        boolean wasRunning = AgentStage.RUNNING.equals(target.getStatus());
         target.setStatus(status);
         target.setDetail(detail);
-        if (touchStart) {
+        if (touchStart && !wasRunning) {
             target.setStartedAt(System.currentTimeMillis());
         }
         target.setEndedAt(AgentStage.RUNNING.equals(status) ? null : System.currentTimeMillis());

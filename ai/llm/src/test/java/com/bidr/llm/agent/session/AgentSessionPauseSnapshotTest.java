@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Title: AgentSessionPauseSnapshotTest
@@ -23,7 +24,9 @@ import static org.junit.Assert.assertNull;
  *         {@link AgentSessionContext#awaitResumeIfPaused()}，只靠醒查处回落会把快照永久卡在 PAUSED；</li>
  *     <li><b>投影不越界</b>：终态（FINISHED/STOPPED/FAILED）不参与投影，防整快照回写把终态顶回运行态；</li>
  *     <li><b>stageDetail 三条腿</b>：刷新 detail 但不重置 startedAt；仅对 running 段生效
- *         （pending/done 段一律忽略，防「还没开始」或「已完成」被刷成进行中）。</li>
+ *         （pending/done 段一律忽略，防「还没开始」或「已完成」被刷成进行中）；</li>
+ *     <li><b>stageStart 计时基线</b>：同一 running 段重复 stageStart ＝ 进度刷新，不重置 startedAt
+ *         （消费方既有写法不会把阶段条 elapsed 打回零）；从终态重新起跑才重新打戳。</li>
  * </ul>
  * 桩以 {@code saveState} 入参的状态值为读数（等价 Redis 序列化那一刻的快照），
  * 若 store 与研究对象同引用则测不出本机制——内存形态共享引用，故此处用 mock 复刻整快照回写。
@@ -123,6 +126,31 @@ public class AgentSessionPauseSnapshotTest {
         assertEquals("完成", stage("dept-a").getDetail());
         ctx.stageDetail("dept-missing", "未声明的段");
         assertEquals(AgentSessionState.RUNNING, lastPersisted());
+    }
+
+    @Test
+    public void repeatedStageStartKeepsElapsedBaseline() throws InterruptedException {
+        ctx.stageStart("dept-a", "第 1/8 项判分中…");
+        Long first = stage("dept-a").getStartedAt();
+        // 跨毫秒再刷：否则「重置」与「保留」在时间戳上不可分辨，本针咬不到旧实现
+        Thread.sleep(5);
+        ctx.stageStart("dept-a", "第 2/8 项判分中…");
+        assertEquals("同一 running 段重复 stageStart ＝ 进度刷新，不得把 elapsed 打回零",
+                first, stage("dept-a").getStartedAt());
+        assertEquals("第 2/8 项判分中…", stage("dept-a").getDetail());
+    }
+
+    @Test
+    public void restartFromTerminalRestampsBaseline() throws InterruptedException {
+        ctx.stageStart("dept-a", "判分中…");
+        Long first = stage("dept-a").getStartedAt();
+        ctx.stageDone("dept-a", "完成");
+        Thread.sleep(5);
+        ctx.stageStart("dept-a", "重跑该段…");
+        assertTrue("从终态重新起跑才重新打戳（重试/续跑的计时属于新一轮）",
+                stage("dept-a").getStartedAt() > first);
+        assertEquals(AgentStage.RUNNING, stage("dept-a").getStatus());
+        assertNull(stage("dept-a").getEndedAt());
     }
 
     private AgentStage stage(String key) {
