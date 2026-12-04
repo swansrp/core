@@ -512,9 +512,12 @@ public class AgentSessionContext {
             // 🔴 暂停态对齐（Redis 整快照回写形态必需）：本 run 线程持有的 state 是私有副本，status
             // 恒为启动值 RUNNING；HTTP 侧 pause 经 transition 写进快照的 PAUSED 会被本线程下一次
             // 阶段/live/计划写点的整快照回写顶掉——若会话内有周期性持久写点的长阶段（如批量判分的
-            // 部门段），暂停态永不显示。落快照前随暂停控制键对齐；内存形态 isPaused 仅一次本地键检查
-            if (isPaused()) {
-                state.setStatus(AgentSessionState.PAUSED);
+            // 部门段），暂停态永不显示。故每次落快照都按暂停控制键<b>重新投影</b> RUNNING⇄PAUSED：
+            // 暂停事实不烙进私有副本，恢复后无需等线程走到 awaitResumeIfPaused（流式撰写报告这类长阶段
+            // 根本不过该点），首个写点即自动回 RUNNING。终态不参与投影，防整快照回写把终态顶回运行态
+            String copyStatus = state.getStatus();
+            if (AgentSessionState.RUNNING.equals(copyStatus) || AgentSessionState.PAUSED.equals(copyStatus)) {
+                state.setStatus(isPaused() ? AgentSessionState.PAUSED : AgentSessionState.RUNNING);
             }
             state.setHeartbeat(System.currentTimeMillis());
             store.saveState(state);
