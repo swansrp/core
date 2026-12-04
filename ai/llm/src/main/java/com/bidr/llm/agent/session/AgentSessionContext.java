@@ -440,6 +440,26 @@ public class AgentSessionContext {
         updateStage(key, AgentStage.RUNNING, detail, true);
     }
 
+    /**
+     * 阶段进行中详情刷新（不重置 startedAt 计时）：长阶段内部有推进节奏时刷新 detail 文案
+     * （如「第 3/12 项 判分中…」），阶段条的 elapsed/预计剩余仍以 {@link #stageStart} 时刻为基线连续累计。
+     * 仅对 running 段生效：pending 段（尚未 stageStart）与非 running 终态段一律忽略，
+     * 避免把「还没开始」或「已完成」刷成进行中；未命中声明清单记日志
+     */
+    public void stageDetail(String key, String detail) {
+        AgentStage target = findStage(key);
+        if (target == null) {
+            log.warn("阶段上报未命中声明清单, sessionId={}, key={}", state.getSessionId(), key);
+            return;
+        }
+        if (!AgentStage.RUNNING.equals(target.getStatus())) {
+            return;
+        }
+        target.setDetail(detail);
+        persistAndPublishStatus();
+        emit(AgentEvent.STAGE, target);
+    }
+
     /** 阶段完成（detail 可携成果摘要，如「实体 12 / 维度 8」） */
     public void stageDone(String key, String detail) {
         updateStage(key, AgentStage.OK, detail, false);
@@ -456,13 +476,7 @@ public class AgentSessionContext {
     }
 
     private void updateStage(String key, String status, String detail, boolean touchStart) {
-        AgentStage target = null;
-        for (AgentStage stage : state.getStages()) {
-            if (stage.getKey() != null && stage.getKey().equals(key)) {
-                target = stage;
-                break;
-            }
-        }
+        AgentStage target = findStage(key);
         if (target == null) {
             log.warn("阶段上报未命中声明清单, sessionId={}, key={}", state.getSessionId(), key);
             return;
@@ -477,6 +491,16 @@ public class AgentSessionContext {
         emit(AgentEvent.STAGE, target);
     }
 
+    /** 按 key 取声明清单里的阶段（未声明返回 null） */
+    private AgentStage findStage(String key) {
+        for (AgentStage stage : state.getStages()) {
+            if (stage.getKey() != null && stage.getKey().equals(key)) {
+                return stage;
+            }
+        }
+        return null;
+    }
+
     /** 阶段快照落 store（写失败仅记日志，不阻断业务执行）；
      *  落快照同时刷新心跳：本方法由 run 线程调用（pushLive/阶段/计划等高频写入），
      *  或 run 线程阻塞于 LLM 闩期间与之时间互斥的 okhttp 流回调线程（live 帧经
@@ -485,6 +509,13 @@ public class AgentSessionContext {
      *  会话满 180s 后被查询侧误判执行实例失联 */
     private void persistStages() {
         try {
+            // 🔴 暂停态对齐（Redis 整快照回写形态必需）：本 run 线程持有的 state 是私有副本，status
+            // 恒为启动值 RUNNING；HTTP 侧 pause 经 transition 写进快照的 PAUSED 会被本线程下一次
+            // 阶段/live/计划写点的整快照回写顶掉——若会话内有周期性持久写点的长阶段（如批量判分的
+            // 部门段），暂停态永不显示。落快照前随暂停控制键对齐；内存形态 isPaused 仅一次本地键检查
+            if (isPaused()) {
+                state.setStatus(AgentSessionState.PAUSED);
+            }
             state.setHeartbeat(System.currentTimeMillis());
             store.saveState(state);
         } catch (Exception e) {
@@ -708,6 +739,9 @@ public class AgentSessionContext {
         if (isStopRequested()) {
             return null;
         }
+        // 恢复醒查：私有副本状态回落 RUNNING——暂停期间 persistStages 的对齐已把副本置为 PAUSED，
+        // 不回落则恢复后首次阶段/live 写点又把快照顶回 PAUSED（与上方对齐同一根因的恢复侧）
+        state.setStatus(AgentSessionState.RUNNING);
         String guidance = store.consumeResumeGuidance(state.getSessionId());
         emit(AgentEvent.RESUMED, guidance == null ? "会话已恢复" : "会话已恢复（附带用户补充指导）");
         if (guidance != null && !guidance.trim().isEmpty()) {
