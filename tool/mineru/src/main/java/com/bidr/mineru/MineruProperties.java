@@ -11,9 +11,10 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * 🔴 接入键（地址/令牌）正源＝yml 占位符＋环境变量/.env，<b>不进 sys_config</b>（与框架
  * {@code llm.*} 同一归位口径）：本配置无 {@code @MetaParam} 行，改地址/令牌须重启。
  * <p>
- * 两条腿是<b>两套协议</b>不是同一服务的两个地址：自建走 mineru-api 3.x（multipart 提交
- * {@code POST /tasks}），公网 mineru.net 走 v4（预签名直传＋batch 轮询），故分两个配置段。
- * 两腿的调度在 {@code tool/document} 的内置增强腿
+ * 两条腿是<b>两套协议</b>不是同一服务的两个地址：自建走 MinerU <b>V1 Router</b>（v1：JSON 建任务
+ * {@code POST /v1/tasks} → 按回执 PUT 上传 → 轮询 /v1/tasks/{id} → result_url 取 zip，2026-12
+ * 服务端升级后替换原 mineru-api 3.x multipart 协议），公网 mineru.net 走 v4（预签名直传＋batch 轮询），
+ * 故分两个配置段。两腿的调度在 {@code tool/document} 的内置增强腿
  * {@code com.bidr.document.builtin.MineruTranscribeLeg}：云腿令牌配了→云优先、失败回落本地；
  * 没配→只走本地。
  * <p>
@@ -52,9 +53,6 @@ public class MineruProperties {
     /** 读取超时毫秒（取结果 zip 可能较大，给足） */
     private int readTimeoutMs = 120000;
 
-    /** 解析语言（自建腿 lang_list 的缺省；官方语种表 ch / en / ja / ...） */
-    private String lang = "ch";
-
     /** 自建腿配置 */
     private final Local local = new Local();
 
@@ -68,7 +66,7 @@ public class MineruProperties {
     private final Proxy proxy = new Proxy();
 
     /**
-     * 自建 MinerU（mineru-api 3.x）接入段。
+     * 自建 MinerU（V1 Router）接入段。
      */
     @Data
     public static class Local {
@@ -79,11 +77,16 @@ public class MineruProperties {
         private String baseUrl = "";
 
         /**
-         * 解析后端（透传 MinerU backend）：{@code hybrid-auto-engine}（默认，传统流水线+VLM 兜版面）
-         * / {@code vlm-auto-engine}（纯 VLM）/ {@code pipeline}（纯传统，内层 vLLM 挂掉时的降级档——
-         * ⚠️ 此时 /health 仍报 healthy，只在任务上报 EngineCore encountered an issue）
+         * OCR 模式（v1 {@code ocr_mode}）：{@code auto}（默认，按文档内容判定）/
+         * {@code txt}（只取文本层）/ {@code ocr}（强制 OCR）
          */
-        private String backend = "hybrid-auto-engine";
+        private String ocrMode = "auto";
+
+        /**
+         * 解析档位（v1 {@code tier}）：{@code flash}/{@code basic}/{@code standard}/{@code advanced}；
+         * 空（默认）＝服务端按支持顺序自动选（standard→basic→flash→advanced）
+         */
+        private String tier = "";
     }
 
     /**

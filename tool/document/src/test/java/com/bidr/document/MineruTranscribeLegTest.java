@@ -219,23 +219,41 @@ class MineruTranscribeLegTest {
 
     private void handleLocal(HttpExchange exchange) throws IOException {
         String path = exchange.getRequestURI().getPath();
-        if ("/tasks".equals(path) && "POST".equals(exchange.getRequestMethod())) {
+        String method = exchange.getRequestMethod();
+        if ("/v1/tasks".equals(path) && "POST".equals(method)) {
             localSubmitCount.incrementAndGet();
-            respondJson(exchange, 200, "{\"task_id\":\"t1\"}");
+            respondJson(exchange, 202, "{\"task_id\":\"t1\",\"status\":\"waiting-file\",\"files\":[{\"file_id\":\"f1\","
+                    + "\"file_name\":\"a.pdf\",\"status\":\"waiting-file\",\"upload\":{\"url\":\"" + basePath(localServer)
+                    + "/v1/tasks/t1/uploads/f1\",\"headers\":{\"Content-Type\":\"application/octet-stream\"},"
+                    + "\"expires_at\":1}}]}");
             return;
         }
-        if (path.endsWith("/result")) {
+        if (path.startsWith("/v1/tasks/t1/uploads/")) {
+            drain(exchange.getRequestBody());
+            respondJson(exchange, 200, "{\"task_id\":\"t1\",\"file_id\":\"f1\",\"status\":\"pending\"}");
+            return;
+        }
+        if (path.startsWith("/v1/files/")) {
             respondBytes(exchange, 200, zipOf("本地腿正文"));
             return;
         }
-        respondJson(exchange, 200, "{\"status\":\"" + localState + "\"}");
+        respondJson(exchange, 200, "{\"task_id\":\"t1\",\"status\":\"" + localState + "\",\"files\":[{\"file_id\":\"f1\","
+                + "\"status\":\"completed\",\"result_url\":\"" + basePath(localServer) + "/v1/files/f1/content\"}]}");
     }
 
-    /** 取 minio/local 两条腿共用的最小 zip：只要 full.md（腿判据只看 markdown 有无） */
+    /** 上传体必须读干净，否则连接复用会串响应 */
+    private static void drain(java.io.InputStream in) throws IOException {
+        byte[] buf = new byte[4096];
+        while (in.read(buf) > 0) {
+            // discard
+        }
+    }
+
+    /** 取 minio/local 两条腿共用的最小 zip：只要 markdown 正文（腿判据只看 markdown 有无） */
     private static byte[] zipOf(String markdown) throws IOException {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         try (ZipOutputStream zos = new ZipOutputStream(bos)) {
-            zos.putNextEntry(new ZipEntry("full.md"));
+            zos.putNextEntry(new ZipEntry("markdown.md"));
             zos.write(markdown.getBytes(StandardCharsets.UTF_8));
             zos.closeEntry();
             zos.putNextEntry(new ZipEntry("t1_content_list.json"));

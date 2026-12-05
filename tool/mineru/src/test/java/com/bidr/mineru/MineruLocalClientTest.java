@@ -19,8 +19,9 @@ import java.util.zip.ZipOutputStream;
 
 /**
  * Title: MineruLocalClientTest
- * Description: 自建腿协议离线单测（本地 HttpServer 伪端点）。判据全部来自实测约束：
- * multipart 字段名/开关全量核对、状态词表归一、zip 产物归一、缺 md 判失败。
+ * Description: 自建腿协议离线单测（本地 HttpServer 伪 V1 Router）。判据全部来自实测约束：
+ * 建任务 JSON 的 files[].bytes 必带、output_formats=default、ocr_mode/tier 透传、
+ * 按回执 PUT 上传原样二进制、status 词表归一（含 partial/canceled）、result_url 取 zip、缺 md 判失败。
  * CI 可跑、零外部依赖。
  *
  * @author Sharp
@@ -32,12 +33,16 @@ public class MineruLocalClientTest {
 
     private final AtomicReference<String> submitBody = new AtomicReference<>();
 
+    private final AtomicReference<byte[]> uploadBody = new AtomicReference<>();
+
+    private final AtomicReference<String> uploadContentType = new AtomicReference<>();
+
     private MineruProperties properties;
 
     @Before
     public void setUp() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/tasks", this::handleTasks);
+        server.createContext("/v1/", this::handleV1);
         server.start();
         properties = new MineruProperties();
         properties.getLocal().setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort());
@@ -50,41 +55,46 @@ public class MineruLocalClientTest {
     }
 
     @Test
-    public void 提交表单的实测约束全量在场() {
+    public void 建任务与上传的实测约束全量在场() {
+        properties.getLocal().setTier("standard");
         MineruLocalClient client = new MineruLocalClient(properties);
-        String taskId = client.submit("pdf-bytes".getBytes(StandardCharsets.UTF_8), "a.pdf", null, false);
+        byte[] content = "pdf-bytes".getBytes(StandardCharsets.UTF_8);
+        String taskId = client.submit(content, "a.pdf", null, false);
         Assert.assertEquals("t1", taskId);
         String body = submitBody.get();
-        Assert.assertNotNull("伪端点没收到提交", body);
-        // 字段名 files（复数）与带 filename 的文件部件
-        Assert.assertTrue("multipart 文件部件字段名必须是 files 复数", body.contains("name=\"files\""));
-        Assert.assertTrue("文件部件须带 filename（MinerU 据扩展名识别类型）", body.contains("filename=\"a.pdf\""));
-        // 必须显式打开的三个开关（默认均 false，缺一个拿不到结果）
-        Assert.assertTrue("return_md 必须显式开", body.contains("name=\"return_md\"") && body.contains("true"));
-        Assert.assertTrue("return_content_list 必须显式开", body.contains("name=\"return_content_list\""));
-        Assert.assertTrue("response_format_zip 必须显式开", body.contains("name=\"response_format_zip\""));
-        // 转写场景关图片、其余缺省
-        Assert.assertTrue("return_images 应为 false", body.contains("name=\"return_images\"") && body.contains("false"));
-        Assert.assertTrue("lang_list 缺省 ch", body.contains("name=\"lang_list\"") && body.contains("ch"));
-        Assert.assertTrue("backend 缺省 hybrid-auto-engine", body.contains("name=\"backend\"")
-                && body.contains("hybrid-auto-engine"));
-        Assert.assertTrue("parse_method=auto", body.contains("name=\"parse_method\"") && body.contains("auto"));
+        Assert.assertNotNull("伪端点没收到建任务", body);
+        // files[0].bytes 未给 url 时必带（否则服务端 400）
+        Assert.assertTrue("必须声明文件名", body.contains("\"file_name\":\"a.pdf\""));
+        Assert.assertTrue("必须声明字节数", body.contains("\"bytes\":" + content.length));
+        // v1：只要 default 输出（markdown 在 zip 里）
+        Assert.assertTrue("output_formats 必须含 default", body.contains("\"output_formats\":[\"default\"]"));
+        Assert.assertTrue("ocr_mode 缺省 auto 须透传", body.contains("\"ocr_mode\":\"auto\""));
+        Assert.assertTrue("配置了 tier 须透传", body.contains("\"tier\":\"standard\""));
+        // 按回执 PUT 上传原样二进制
+        Assert.assertArrayEquals("上传内容必须与提交字节一致", content, uploadBody.get());
+        Assert.assertEquals("application/octet-stream", uploadContentType.get());
     }
 
     @Test
-    public void 轮询状态词表归一与排队数() {
+    public void 轮询状态词表归一() {
         MineruLocalClient client = new MineruLocalClient(properties);
-        Assert.assertEquals(MineruTaskStatus.COMPLETED, client.poll("t1").getStatus());
-        Assert.assertNull("completed 无错误信息", client.poll("t1").getErrorMessage());
+        MineruTaskStatus completed = client.poll("t1");
+        Assert.assertEquals(MineruTaskStatus.COMPLETED, completed.getStatus());
+        Assert.assertNull("completed 无错误信息", completed.getErrorMessage());
+        Assert.assertEquals("phase 取文件档位", "standard", completed.getPhase());
 
         MineruTaskStatus failed = client.poll("t2");
         Assert.assertEquals(MineruTaskStatus.FAILED, failed.getStatus());
         Assert.assertEquals("boom", failed.getErrorMessage());
 
-        MineruTaskStatus pending = client.poll("t3");
-        Assert.assertEquals(MineruTaskStatus.PENDING, pending.getStatus());
-        Assert.assertEquals(Integer.valueOf(2), pending.getQueueAhead());
-        Assert.assertEquals("hybrid-auto-engine", pending.getPhase());
+        Assert.assertEquals(MineruTaskStatus.PENDING, client.poll("t3").getStatus());
+        Assert.assertEquals("waiting-file 归一 PENDING", MineruTaskStatus.PENDING, client.poll("t7").getStatus());
+        Assert.assertEquals("running 归一 RUNNING", MineruTaskStatus.RUNNING, client.poll("t5").getStatus());
+        MineruTaskStatus canceled = client.poll("t6");
+        Assert.assertEquals("canceled 归一 FAILED", MineruTaskStatus.FAILED, canceled.getStatus());
+        Assert.assertEquals("canceled-msg", canceled.getErrorMessage());
+        Assert.assertEquals("partial 归一 COMPLETED（缺 md 在取件时暴露）",
+                MineruTaskStatus.COMPLETED, client.poll("t8").getStatus());
     }
 
     @Test
@@ -92,7 +102,7 @@ public class MineruLocalClientTest {
         MineruLocalClient client = new MineruLocalClient(properties);
         MineruArtifact artifact = client.fetch("t1");
         Assert.assertEquals("# 标题\n\n正文", artifact.getMarkdown());
-        Assert.assertNotNull("content_list 应在场（提交侧显式开了）", artifact.getContentList());
+        Assert.assertNotNull("content_list 应在场", artifact.getContentList());
         Assert.assertTrue(artifact.getContentList().contains("\"type\""));
         Assert.assertEquals(1, artifact.getImages().size());
         Assert.assertEquals("images/x.jpg", artifact.getImages().get(0).getName());
@@ -110,46 +120,77 @@ public class MineruLocalClientTest {
         }
     }
 
-    // ---------------- 伪端点 ----------------
+    // ---------------- 伪端点（V1 Router） ----------------
 
-    private void handleTasks(HttpExchange exchange) throws IOException {
+    private void handleV1(HttpExchange exchange) throws IOException {
         String path = exchange.getRequestURI().getPath();
-        if ("/tasks".equals(path) && "POST".equals(exchange.getRequestMethod())) {
+        String method = exchange.getRequestMethod();
+        if ("/v1/tasks".equals(path) && "POST".equals(method)) {
             submitBody.set(new String(readAll(exchange.getRequestBody()), StandardCharsets.UTF_8));
-            respond(exchange, 200, "{\"task_id\":\"t1\"}");
+            respond(exchange, 202, "{\"task_id\":\"t1\",\"status\":\"waiting-file\",\"files\":[{\"file_id\":\"f1\","
+                    + "\"file_name\":\"a.pdf\",\"status\":\"waiting-file\",\"upload\":{\"url\":\"" + basePath(server)
+                    + "/v1/tasks/t1/uploads/f1\",\"headers\":{\"Content-Type\":\"application/octet-stream\"},"
+                    + "\"expires_at\":1}}]}");
             return;
         }
-        if (path.matches("/tasks/t1") || path.matches("/tasks/t1/result")) {
-            if (path.endsWith("/result")) {
-                respond(exchange, 200, zipOf("# 标题\n\n正文",
-                        "[{\"type\":\"text\",\"text\":\"正文\",\"page_idx\":0,\"bbox\":[1,2,3,4]}]",
-                        "img".getBytes(StandardCharsets.UTF_8)));
-            } else {
-                respond(exchange, 200, "{\"status\":\"completed\",\"backend\":\"hybrid-auto-engine\"}");
-            }
+        if ("/v1/tasks/t1/uploads/f1".equals(path) && "PUT".equals(method)) {
+            uploadBody.set(readAll(exchange.getRequestBody()));
+            uploadContentType.set(exchange.getRequestHeaders().getFirst("Content-Type"));
+            respond(exchange, 200, "{\"task_id\":\"t1\",\"file_id\":\"f1\",\"status\":\"pending\"}");
             return;
         }
-        if ("/tasks/t2".equals(path)) {
-            respond(exchange, 200, "{\"status\":\"failed\",\"error\":\"boom\"}");
+        if ("/v1/files/f1/content".equals(path)) {
+            respond(exchange, 200, zipOf("# 标题\n\n正文",
+                    "[{\"type\":\"text\",\"text\":\"正文\",\"page_idx\":0,\"bbox\":[1,2,3,4]}]",
+                    "img".getBytes(StandardCharsets.UTF_8)));
             return;
         }
-        if ("/tasks/t3".equals(path)) {
-            respond(exchange, 200, "{\"status\":\"pending\",\"backend\":\"hybrid-auto-engine\",\"queued_ahead\":2}");
-            return;
-        }
-        if ("/tasks/t4/result".equals(path)) {
+        if ("/v1/files/f4/content".equals(path)) {
             // 只回 content_list，缺 md ⇒ 解码必须判失败
             respond(exchange, 200, zipOf(null, "[]", null));
             return;
         }
+        if (path.startsWith("/v1/tasks/t")) {
+            respond(exchange, 200, taskDetail(path.substring("/v1/tasks/".length())));
+            return;
+        }
         respond(exchange, 404, "{}");
+    }
+
+    private String taskDetail(String taskId) {
+        switch (taskId) {
+            case "t1":
+                return "{\"task_id\":\"t1\",\"status\":\"completed\",\"files\":[{\"file_id\":\"f1\","
+                        + "\"status\":\"completed\",\"parse\":{\"tier\":\"standard\"},\"result_url\":\""
+                        + basePath(server) + "/v1/files/f1/content\"}]}";
+            case "t2":
+                return "{\"task_id\":\"t2\",\"status\":\"failed\",\"error\":{\"code\":\"parse_failed\","
+                        + "\"message\":\"boom\"}}";
+            case "t3":
+                return "{\"task_id\":\"t3\",\"status\":\"pending\"}";
+            case "t4":
+                return "{\"task_id\":\"t4\",\"status\":\"completed\",\"files\":[{\"file_id\":\"f4\","
+                        + "\"status\":\"completed\",\"result_url\":\"" + basePath(server) + "/v1/files/f4/content\"}]}";
+            case "t5":
+                return "{\"task_id\":\"t5\",\"status\":\"running\"}";
+            case "t6":
+                return "{\"task_id\":\"t6\",\"status\":\"canceled\",\"error\":{\"code\":\"canceled\","
+                        + "\"message\":\"canceled-msg\"}}";
+            case "t7":
+                return "{\"task_id\":\"t7\",\"status\":\"waiting-file\"}";
+            case "t8":
+                return "{\"task_id\":\"t8\",\"status\":\"partial\",\"files\":[{\"file_id\":\"f8\","
+                        + "\"status\":\"failed\"}]}";
+            default:
+                return "{}";
+        }
     }
 
     static byte[] zipOf(String markdown, String contentList, byte[] image) throws IOException {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         try (ZipOutputStream zos = new ZipOutputStream(bos)) {
             if (markdown != null) {
-                zos.putNextEntry(new ZipEntry("full.md"));
+                zos.putNextEntry(new ZipEntry("markdown.md"));
                 zos.write(markdown.getBytes(StandardCharsets.UTF_8));
                 zos.closeEntry();
             }

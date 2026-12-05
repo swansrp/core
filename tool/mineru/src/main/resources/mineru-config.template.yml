@@ -37,18 +37,17 @@ mineru:
   # 读取超时毫秒（结果 zip 可能较大）。[120000]
   read-timeout-ms:
 
-  # 解析语言（自建腿 lang_list 缺省；官方语种表 ch/en/ja/...）。[ch]
-  lang:
-
   # ---------------------------------------------------------------------------
-  # ① 自建腿（mineru-api 3.x：multipart POST /tasks）——内网/本地部署形态
+  # ① 自建腿（MinerU V1 Router：JSON 建任务 POST /v1/tasks → PUT 上传 → 轮询 → result_url）——内网/本地部署形态
+  #    2026-12 服务端升级 v1 后替换原 mineru-api 3.x multipart 协议，旧 /tasks 已 404
   # ---------------------------------------------------------------------------
   local:
     # 服务地址（如 http://10.3.5.103:8002）。🔴 留空＝无本地腿，只剩云腿可用。[空]
     base-url:
-    # 解析后端：hybrid-auto-engine（默认）/ vlm-auto-engine（纯 VLM）/ pipeline
-    # （内层 vLLM 挂掉时的降级档，此时 /health 仍报 healthy 只在任务上报错）。[hybrid-auto-engine]
-    backend:
+    # OCR 模式：auto（默认，按文档内容判定）/ txt / ocr。[auto]
+    ocr-mode:
+    # 解析档位：flash / basic / standard / advanced；留空＝服务端按支持顺序自动选。[空]
+    tier:
 
   # ---------------------------------------------------------------------------
   # ② 公网腿（mineru.net v4：预签名直传＋batch 轮询）——额度按页计（免费 1000 页）
