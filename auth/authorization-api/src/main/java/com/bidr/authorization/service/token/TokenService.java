@@ -227,6 +227,13 @@ public interface TokenService {
     void removeToken();
 
     /**
+     * 删除某账号的全部登录 token（token 异常熔断封禁用）
+     *
+     * @param customerNumber 客户号
+     */
+    void removeAllTokens(String customerNumber);
+
+    /**
      * 将map存入token
      *
      * @param token
