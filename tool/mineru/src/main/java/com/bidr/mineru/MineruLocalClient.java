@@ -32,7 +32,9 @@ import java.net.Proxy;
  *       failed/canceled 的原因在 {@code error.message}；{@code partial} 按可继续取件处理
  *       （单文件场景缺 md 会在取件阶段暴露）；</li>
  *   <li>结果 zip 条目含 {@code markdown.md}、{@code *_content_list_v2.json}、中间 json、images/，
- *       解码口径见 {@link MineruArtifactCodec}。</li>
+ *       解码口径见 {@link MineruArtifactCodec}；</li>
+ *   <li><b>瞬时错误重试</b>：建任务/上传/轮询/取件遇到 502/503（Router 上游 worker 瞬时失败）自动重试一次，
+ *       1.5s 间隔；超时类不走重试（直接抛给调用方回落本地解析）。</li>
  * </ul>
  * 供后台任务链式消费方（自管轮询节奏）与 {@code tool/document} 的内置增强腿
  * {@code com.bidr.document.builtin.MineruTranscribeLeg} 共用。
@@ -90,8 +92,8 @@ public class MineruLocalClient {
         // 显式 application/json：RestTemplate 默认转换器链同时含 XML，JsonNode 体不加该头会被写成 XML（服务端 415）
         HttpHeaders jsonHeaders = new HttpHeaders();
         jsonHeaders.setContentType(MediaType.APPLICATION_JSON);
-        JsonNode created = restTemplate.postForObject(url("/v1/tasks"),
-                new HttpEntity<>(body, jsonHeaders), JsonNode.class);
+        JsonNode created = retryOnTransient(() -> restTemplate.postForObject(url("/v1/tasks"),
+                new HttpEntity<>(body, jsonHeaders), JsonNode.class));
         String taskId = created == null ? "" : created.path("task_id").asText("");
         JsonNode upload = created == null ? null : created.path("files").path(0).path("upload");
         String uploadUrl = upload == null ? "" : upload.path("url").asText("");
@@ -106,13 +108,14 @@ public class MineruLocalClient {
         if (uploadHeaders.getContentType() == null) {
             uploadHeaders.setContentType(MediaType.APPLICATION_OCTET_STREAM);
         }
-        restTemplate.exchange(uploadUrl, HttpMethod.PUT, new HttpEntity<>(content, uploadHeaders), Void.class);
+        retryOnTransient(() -> restTemplate.exchange(uploadUrl, HttpMethod.PUT,
+                new HttpEntity<>(content, uploadHeaders), Void.class));
         return taskId;
     }
 
     /** 轮询任务状态（归一四态） */
     public MineruTaskStatus poll(String taskId) {
-        JsonNode resp = restTemplate.getForObject(url("/v1/tasks/" + taskId), JsonNode.class);
+        JsonNode resp = retryOnTransient(() -> restTemplate.getForObject(url("/v1/tasks/" + taskId), JsonNode.class));
         MineruTaskStatus status = new MineruTaskStatus();
         if (resp == null) {
             status.setStatus(MineruTaskStatus.RUNNING);
@@ -143,13 +146,35 @@ public class MineruLocalClient {
 
     /** 取结果 zip 并归一（markdown/content_list/图片） */
     public MineruArtifact fetch(String taskId) {
-        JsonNode detail = restTemplate.getForObject(url("/v1/tasks/" + taskId), JsonNode.class);
+        JsonNode detail = retryOnTransient(() -> restTemplate.getForObject(url("/v1/tasks/" + taskId), JsonNode.class));
         String resultUrl = detail == null ? "" : detail.path("files").path(0).path("result_url").asText("");
         if (!StringUtils.hasText(resultUrl)) {
             throw new IllegalStateException("MinerU 结果为空: " + taskId);
         }
-        byte[] zip = restTemplate.getForObject(resultUrl, byte[].class);
+        byte[] zip = retryOnTransient(() -> restTemplate.getForObject(resultUrl, byte[].class));
         return MineruArtifactCodec.readZip(zip, taskId);
+    }
+
+    /**
+     * 瞬时错误重试（502/503：Router 上游 worker 瞬时失败，重试一次大概率成功）；
+     * 其余异常原样抛出（超时类由调用方回落本地解析，不在此拖延）。
+     */
+    private <T> T retryOnTransient(java.util.function.Supplier<T> action) {
+        try {
+            return action.get();
+        } catch (org.springframework.web.client.HttpServerErrorException e) {
+            int code = e.getRawStatusCode();
+            if (code != 502 && code != 503) {
+                throw e;
+            }
+            try {
+                Thread.sleep(1500);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw e;
+            }
+            return action.get();
+        }
     }
 
     private String url(String path) {

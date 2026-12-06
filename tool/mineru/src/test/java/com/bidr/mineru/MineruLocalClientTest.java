@@ -37,6 +37,12 @@ public class MineruLocalClientTest {
 
     private final AtomicReference<String> uploadContentType = new AtomicReference<>();
 
+    /** 502 重试腿：retry.pdf 首次建任务返 502，第二次正常 */
+    private final java.util.concurrent.atomic.AtomicInteger retryAttempts = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** 非 502 不重试腿：err500.pdf 恒 500 */
+    private final java.util.concurrent.atomic.AtomicInteger err500Attempts = new java.util.concurrent.atomic.AtomicInteger();
+
     private MineruProperties properties;
 
     @Before
@@ -110,6 +116,26 @@ public class MineruLocalClientTest {
     }
 
     @Test
+    public void 建任务遇502自动重试一次() {
+        MineruLocalClient client = new MineruLocalClient(properties);
+        String taskId = client.submit("pdf-bytes".getBytes(StandardCharsets.UTF_8), "retry.pdf", null, false);
+        Assert.assertEquals("t1", taskId);
+        Assert.assertEquals("502 应触发且只触发一次重试", 2, retryAttempts.get());
+    }
+
+    @Test
+    public void 非502错误不重试() {
+        MineruLocalClient client = new MineruLocalClient(properties);
+        try {
+            client.submit("pdf-bytes".getBytes(StandardCharsets.UTF_8), "err500.pdf", null, false);
+            Assert.fail("500 必须原样抛出");
+        } catch (org.springframework.web.client.HttpServerErrorException e) {
+            Assert.assertEquals(500, e.getRawStatusCode());
+        }
+        Assert.assertEquals("非 502/503 不得重试", 1, err500Attempts.get());
+    }
+
+    @Test
     public void 缺markdown的zip判失败() {
         MineruLocalClient client = new MineruLocalClient(properties);
         try {
@@ -126,7 +152,17 @@ public class MineruLocalClientTest {
         String path = exchange.getRequestURI().getPath();
         String method = exchange.getRequestMethod();
         if ("/v1/tasks".equals(path) && "POST".equals(method)) {
-            submitBody.set(new String(readAll(exchange.getRequestBody()), StandardCharsets.UTF_8));
+            String body = new String(readAll(exchange.getRequestBody()), StandardCharsets.UTF_8);
+            submitBody.set(body);
+            if (body.contains("retry.pdf") && retryAttempts.incrementAndGet() == 1) {
+                respond(exchange, 502, "<html>504 proxy error</html>");
+                return;
+            }
+            if (body.contains("err500.pdf")) {
+                err500Attempts.incrementAndGet();
+                respond(exchange, 500, "{}");
+                return;
+            }
             respond(exchange, 202, "{\"task_id\":\"t1\",\"status\":\"waiting-file\",\"files\":[{\"file_id\":\"f1\","
                     + "\"file_name\":\"a.pdf\",\"status\":\"waiting-file\",\"upload\":{\"url\":\"" + basePath(server)
                     + "/v1/tasks/t1/uploads/f1\",\"headers\":{\"Content-Type\":\"application/octet-stream\"},"
