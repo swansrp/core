@@ -425,6 +425,39 @@ document 的 `VisionConfigProvider` / `FileMarkdownService` 等供给面；反�
   （`VISION_BASE_URL` / `VISION_API_KEY` / `VISION_MODEL_NAME` / `VISION_TIMEOUT_SECONDS`，已注册为 `LlmParam`）
   → `llm.vision.*` yaml（见配置表）；多模态调用的代理同样复用 `llm.proxy.*`。
 
+## AgentLoopOptions 全字段速查（工具循环治理面）
+
+`ToolAgentRunner.run(...)` 的治理面＝`AgentLoopOptions`（**代码级 API，非部署配置**——各业务链按自己
+节奏显式装配；部署侧灰度键逐键明细见 `doc/模块配置项归位与优先级.md` llm 节）。逐字段语义以类注释为正源，本表供速查：
+
+| 字段 | 出厂默认 | 语义 |
+|---|---|---|
+| `maxRounds` | 30 | 轮次上限；触顶走续期/收口流程 |
+| `memoryWindow` | 60 | 工具记忆滑窗（条数驱逐；**不作用于主干**，主干只受 token 预算管） |
+| `pinnedTools` | 空 | 钉窗工具集：「AI 调用↔结果」消息对永不驱逐（如 askUser 的用户已确认口径） |
+| `askBeforeCloseout` | true | 触顶先合成 askUser 问「继续/结束」（未注册 askUser 自动跳过；只作用轮次触顶） |
+| `roundExtension` / `maxRoundExtensions` | 12 / 1 | 续期一次授予轮数 / 续期次数上限（每次续期须用户真人确认） |
+| `budgetSeconds` | 0（不限） | 会话总时间预算；超限直接走收口（续轮救不了时间预算） |
+| `budgetExemptTools` | 空 | 时间预算豁免集：交互等待类（askUser）不计入，防「等用户归来即强制收口」 |
+| `roundExemptTools` | 空 | 轮次豁免集：整轮只调这些工具＝不消耗轮次配额（时间预算仍兜底防无限仪式） |
+| `cachedTools` | 空 | 同参缓存集：同名+同参直接回缓存零执行（只登记只读探索类，副作用工具严禁） |
+| `closeoutKeepTools` | 空 | 触顶收口仍带规格的工具（save/finish 落库类；探索类严禁登记——收口的意义是终结探索） |
+| `closeoutMaxRounds` | 3 | 收口段保留工具执行批数上限，到顶无工具面强制直出（3=save→finish→askUser 三连够用） |
+| `contextTokenBudget` | 0（关） | 🔴 开关键：上下文 token 预算（估算，只高不低）＝驱逐摘要带句柄＋注册回捞工具 |
+| `toolResultOffloadChars` | 0（关） | 🔴 开关键：入场卸载阈值（字）＝超长工具结果入场换「预览+tool_call_id 句柄」指针 |
+| `failureBreaker` | null | 失败分类熔断器（业务注入的策略对象，**非运维配置项**） |
+
+**开关键 vs 闸门键取值通识**（机制正源＝`AgentContextBudget`，六键出厂值见 `doc/模块配置项归位与优先级.md` llm 节）：
+
+- 取值优先序＝**代码 `set` 正值 > sys_config 库值 > 出厂默认**——代码 set 正值后 sys_config 对该链
+  **失效（填 0 也关不掉，想关只能改代码）**；要保留运维灰度能力的链就不要在代码里 set。
+- 开关键（`contextTokenBudget` / `toolResultOffloadChars`）出厂 0＝全关：关闭态逐字符不变
+  （I9，budget-0 一致性测试守卫）；0 时回落 sys_config（默认亦 0）。
+- 闸门键（预览 1000 / 回捞次数 3 / 回捞字符 20000 / 缓冲 120000）出厂即保守可用值：
+  库值填 0/非法**回落默认而非关闭**（防误配失控；整体关闭只认开关键置 0）。
+- 回捞工具注册与摘要写句柄同源一刀（`recallUsable`＝任一开关键 > 0）：
+  不会出现「有句柄没工具 / 有工具没句柄」半开态；默认态 specs 与关闭期逐条一致。
+
 ## 框架自带 agent 工具（本模块 6 类 11 只，挂进工具清单即用）
 
 core/llm 的 agent 包自带一组**纯通用工具**（业务零绑定），业务 agent 把实例加进工具清单即可；
