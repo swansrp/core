@@ -4,10 +4,12 @@ import com.bidr.authorization.bo.token.TokenInfo;
 import com.bidr.authorization.constants.param.AccountParam;
 import com.bidr.authorization.constants.token.TokenItem;
 import com.bidr.authorization.constants.token.TokenType;
+import com.bidr.authorization.guard.TokenGuardProperties;
 import com.bidr.authorization.holder.TokenHolder;
 import com.bidr.authorization.service.token.TokenService;
 import com.bidr.authorization.utils.token.AuthTokenUtil;
 import com.bidr.kernel.constant.err.ErrCodeSys;
+import com.bidr.kernel.exception.ServiceException;
 import com.bidr.kernel.utils.DateUtil;
 import com.bidr.kernel.utils.FuncUtil;
 import com.bidr.kernel.utils.JsonUtil;
@@ -44,6 +46,7 @@ public class TokenServiceImpl implements TokenService {
 
     private final RedisService redisService;
     private final SysConfigCacheService frameCacheService;
+    private final TokenGuardProperties tokenGuardProperties;
 
     @Override
     public String fetchToken() {
@@ -76,6 +79,11 @@ public class TokenServiceImpl implements TokenService {
     @Override
     public boolean verifyToken(TokenInfo token) {
         Validator.assertNotNull(token, ErrCodeSys.SYS_SESSION_TIME_OUT);
+        if (tokenGuardProperties.isEnabled() && FuncUtil.isNotEmpty(token.getCustomerNumber())
+                && Boolean.TRUE.equals(redisService.hasKey(
+                TokenGuardProperties.BAN_PREFIX + token.getCustomerNumber()))) {
+            return false;
+        }
         boolean result = redisService.hasKey(getKey(token));
         if (result) {
             try {
@@ -127,6 +135,11 @@ public class TokenServiceImpl implements TokenService {
     }
 
     private TokenInfo buildToken(String customerNumber, TokenType tokenType) {
+        if (tokenGuardProperties.isEnabled() && FuncUtil.isNotEmpty(customerNumber)
+                && Boolean.TRUE.equals(redisService.hasKey(
+                TokenGuardProperties.BAN_PREFIX + customerNumber))) {
+            throw new ServiceException(ErrCodeSys.SYS_ERR_MSG, "账号异常频率过高，已被临时限制，请稍后再试");
+        }
         AccountParam expiredParam = getExpiredParamByTokenType(tokenType.toString());
         int expired = frameCacheService.getParamInt(expiredParam);
         TokenInfo token = AuthTokenUtil.buildToken(RandomUtil.getUUID(), tokenType, customerNumber, expired);
@@ -283,6 +296,19 @@ public class TokenServiceImpl implements TokenService {
     @Override
     public void removeToken() {
         removeToken(getToken());
+    }
+
+    @Override
+    public void removeAllTokens(String customerNumber) {
+        if (FuncUtil.isEmpty(customerNumber)) {
+            return;
+        }
+        for (TokenType type : TokenType.values()) {
+            if (type == TokenType.GUEST_TOKEN) {
+                continue;
+            }
+            removeTokenForLoginSingleton(customerNumber, type);
+        }
     }
 
     @Override
