@@ -20,7 +20,8 @@ import java.util.regex.Pattern;
  * pruneAnchorSkeletons 整支剪除（不因他人模块未打包而炸）；
  * 可选 appCode 键＝归属子系统（ac_subsystem.app_code，声明即随船种列；缺省 null＝平台自身），
  * 判重/合并维度含 app_code——跨 app 同 path 不复用锚点（同 appCode 才算同一锚点）；
- * 校验＝component 全局唯一（非空者）＋同父 title 唯一＋path 单段合法＋appCode 列宽——冲突即抛，配置错误开发期炸。
+ * 校验＝component 全局唯一（非空者）＋同父 title 唯一＋path 单段合法＋appCode 列宽
+ * ＋外链（isFrame）专项（叶子必 URL、外链不声明 component）——冲突即抛，配置错误开发期炸。
  * Copyright: Copyright (c) 2026 Company: Bidr Ltd.
  *
  * @author Sharp
@@ -34,6 +35,8 @@ public final class MenuDeclaration {
     public static final String ROOT_KEY = "menus";
     /** 路由段形态：单段英文标识（字母打头，限 ac_menu.path 列宽内） */
     static final Pattern PATH_PATTERN = Pattern.compile("^[A-Za-z][A-Za-z0-9_-]{0,49}$");
+    /** 叶子外链 URL 形态：完整 http(s) 地址（前端 split('http') 取余段直开新页签，见 Node.isFrame） */
+    static final Pattern URL_PATTERN = Pattern.compile("^https?://\\S+$");
     /** 列宽（与 ac_menu DDL 对齐，声明超宽在解析期即拦） */
     static final int TITLE_MAX = 50;
     static final int PATH_MAX = 200;
@@ -60,6 +63,13 @@ public final class MenuDeclaration {
          * app 父行下 ⇒ 读侧两侧皆不可见（平台 IS NULL 不命中其 grand_id 链、app 等值不命中 NULL）
          * ——静默劈树无报错。整树归属必须每节点显式声明（跨模块骨架同）。 */
         public String appCode;
+        /** 外链（可选键 isFrame: true；缺省 null＝站内页）。落 is_frame 列（'1'/'0'）——🔴 列注释
+         * 「0是 1否」与运行语义相反，以前端定稿（U136-g）为准：'1' 才是外链（读侧 !!+isFrame）。
+         * 两种合法形态（校验见 validateTree）：
+         * ① 叶子外链：path＝完整 http(s) URL、component 必须缺省——点击新页签直开 URL，不走本地路由；
+         * ② 顶级子系统形态：path 仍单段标识、children 照常——子页在新页签落地首个子页。
+         * 可空包装＝归并沿用「一方缺省以另一方为准」的并集语义（与 title/component 同法）。 */
+        public Boolean isFrame;
         public final List<Node> children = new ArrayList<>();
 
         Node(boolean nav, String source) {
@@ -137,6 +147,8 @@ public final class MenuDeclaration {
         node.component = trimToNull(map.get("component"));
         node.icon = trimToNull(map.get("icon"));
         node.appCode = trimToNull(map.get("appCode"));
+        Object isFrame = map.get("isFrame");
+        node.isFrame = isFrame instanceof Boolean ? (Boolean) isFrame : null;
         if (node.title == null) {
             throw declError(source, "菜单节点缺 title");
         }
@@ -201,6 +213,14 @@ public final class MenuDeclaration {
         checkFieldConsistent(existing, "component", existing.component, incoming.component);
         checkFieldConsistent(existing, "icon", existing.icon, incoming.icon);
         checkFieldConsistent(existing, "appCode", existing.appCode, incoming.appCode);
+        // isFrame 可空包装：沿用「一方缺省以另一方为准」的并集语义，双方都声明且不等才算冲突
+        if (incoming.isFrame != null) {
+            if (existing.isFrame != null && !existing.isFrame.equals(incoming.isFrame)) {
+                throw declError(incoming.source, "字段冲突（fail-fast）：" + existing + " 的 isFrame"
+                        + " 两处声明不一致：" + existing.isFrame + " vs " + incoming.isFrame);
+            }
+            existing.isFrame = incoming.isFrame;
+        }
         for (Node child : incoming.children) {
             boolean hit = false;
             for (Node existChild : existing.children) {
@@ -273,7 +293,15 @@ public final class MenuDeclaration {
         if (node.title == null || node.title.length() > TITLE_MAX) {
             throw declError(node.source, "title 缺省或超宽 " + TITLE_MAX + "：" + node);
         }
-        if (!PATH_PATTERN.matcher(node.path).matches() || node.path.length() > PATH_MAX) {
+        // path 形态：叶子外链＝完整 http(s) URL；其余（含子系统形态外链，path 仍单段）＝单段英文标识。
+        // 声明了 component 的外链不进 URL 分流（让位给下面的「外链不得声明 component」专项，报错不误导）
+        boolean externalLeaf = Boolean.TRUE.equals(node.isFrame) && node.children.isEmpty() && !node.hasComponent();
+        if (externalLeaf) {
+            if (!URL_PATTERN.matcher(node.path).matches() || node.path.length() > PATH_MAX) {
+                throw declError(node.source, "叶子外链 path 必须是完整 http(s) URL（≤" + PATH_MAX
+                        + "）：" + node + "（path=" + node.path + "）");
+            }
+        } else if (!PATH_PATTERN.matcher(node.path).matches() || node.path.length() > PATH_MAX) {
             throw declError(node.source, "path 非单段英文标识或超宽 " + PATH_MAX + "：" + node
                     + "（path=" + node.path + "）");
         }
@@ -282,6 +310,10 @@ public final class MenuDeclaration {
         }
         if (node.appCode != null && node.appCode.length() > APP_CODE_MAX) {
             throw declError(node.source, "appCode 超宽 " + APP_CODE_MAX + "：" + node);
+        }
+        // 外链专项：不解析为本地页面 ⇒ 不得声明 component；叶子/子系统两形态的 path 已在上面分流校验
+        if (Boolean.TRUE.equals(node.isFrame) && node.hasComponent()) {
+            throw declError(node.source, "外链节点不得声明 component（不解析为本地页面）：" + node);
         }
         if (node.hasComponent()) {
             if (node.component.length() > COMPONENT_MAX) {
@@ -294,7 +326,8 @@ public final class MenuDeclaration {
             if (!components.add(node.component)) {
                 throw declError(node.source, "component 全局唯一冲突：" + node.component + "（" + node + "）");
             }
-        } else if (node.children.isEmpty()) {
+        } else if (node.children.isEmpty() && !Boolean.TRUE.equals(node.isFrame)) {
+            // 空挂豁免叶子外链：无 component 是外链的合法形态（URL 直开，不走路由）
             throw declError(node.source, "空挂节点（既无 component 又无 children）：" + node);
         }
         Set<String> titlesUnderParent = new HashSet<>();
@@ -314,6 +347,7 @@ public final class MenuDeclaration {
         copy.component = src.component;
         copy.icon = src.icon;
         copy.appCode = src.appCode;
+        copy.isFrame = src.isFrame;
         for (Node child : src.children) {
             copy.children.add(cloneTree(child));
         }

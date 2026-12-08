@@ -217,7 +217,9 @@ public class MenuSeeder implements ApplicationRunner {
 
     /**
      * 插一行并把形态钉到库基线：
-     * visible/status='1'、client_type='0'、ancestors='#'、query=''、is_frame/is_cache='0'；
+     * visible/status='1'、client_type='0'、ancestors='#'、query=''、is_cache='0'、
+     * is_frame 按声明（缺省'0'＝站内；'1'＝外链——🔴 列注释「0是 1否」与运行语义相反，
+     * 以前端定稿 U136-g 为准：'1' 才是外链；且只插不覆盖，存量行改外链走菜单管理页）；
      * app_code 按声明落列（缺省 null＝平台自身）；
      * key=menu_id 回填（框架 AdminMenuService.addMenu 同姿势）；只对这一类新行绑 admin 角色。
      * 包可见＝离线单测直接捕获实体断言落列（不为测试拓宽公开 API）。
@@ -236,7 +238,7 @@ public class MenuSeeder implements ApplicationRunner {
         menu.setComponent(node.hasComponent() ? node.component : "");
         menu.setAppCode(node.hasAppCode() ? node.appCode : null);
         menu.setQuery("");
-        menu.setIsFrame("0");
+        menu.setIsFrame(Boolean.TRUE.equals(node.isFrame) ? "1" : "0");
         menu.setIsCache("0");
         menu.setMenuType(menuType);
         menu.setVisible(CommonConst.YES);

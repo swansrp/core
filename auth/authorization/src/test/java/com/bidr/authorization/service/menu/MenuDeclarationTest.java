@@ -628,4 +628,147 @@ public class MenuDeclarationTest {
                 tree("app-x", leaf("p1", "app-x"), leaf("p2", "app-x"))));
     }
 
+    // ==================== 外链（isFrame）腿（2026-12-08 可选键新增） ====================
+
+    @Test
+    public void isFrameParsesAndDefaultsToNull() {
+        List<Node> roots = one(""
+                + "menus:\n"
+                + "  - title: 导航甲\n"
+                + "    path: navA\n"
+                + "    children:\n"
+                + "      - {title: 外链页, path: 'https://example.com/a', isFrame: true}\n"
+                + "      - {title: 站内页, path: p1, component: /views/one/index.vue}\n");
+        Node external = roots.get(0).children.get(0);
+        Assert.assertTrue("声明 isFrame: true 应解析为 TRUE", Boolean.TRUE.equals(external.isFrame));
+        Assert.assertNull("未声明 isFrame 应保持 null（缺省站内）", roots.get(0).children.get(1).isFrame);
+        validate(roots);
+    }
+
+    /** 正对照：叶子外链（URL path、无 component）不是空挂节点，必须放行。 */
+    @Test
+    public void externalLeafWithUrlPathPassesValidation() {
+        List<Node> roots = one(""
+                + "menus:\n"
+                + "  - title: 导航甲\n"
+                + "    path: navA\n"
+                + "    children:\n"
+                + "      - {title: 外链页, path: 'https://example.com/a?x=1', isFrame: true}\n");
+        validate(roots);
+    }
+
+    /** 叶子外链 path 非完整 URL（单段标识）⇒ 拒（URL 形态错）。 */
+    @Test
+    public void externalLeafWithSegmentPathMustThrow() {
+        List<Node> roots = one(""
+                + "menus:\n"
+                + "  - title: 导航甲\n"
+                + "    path: navA\n"
+                + "    children:\n"
+                + "      - {title: 假外链, path: not-a-url, isFrame: true}\n");
+        assertThrowsContains(() -> validate(roots), "叶子外链 path 必须是完整 http(s) URL");
+    }
+
+    /** 外链节点声明 component ⇒ 拒（外链不解析为本地页面，component 语义冲突）。 */
+    @Test
+    public void externalNodeWithComponentMustThrow() {
+        List<Node> roots = one(""
+                + "menus:\n"
+                + "  - title: 导航甲\n"
+                + "    path: navA\n"
+                + "    children:\n"
+                + "      - {title: 页一, path: p1, component: /views/one/index.vue, isFrame: true}\n");
+        assertThrowsContains(() -> validate(roots), "外链节点不得声明 component");
+    }
+
+    /** 正对照：子系统形态外链（带 children、path 仍单段）放行——子页新页签落地首个子页。 */
+    @Test
+    public void externalSubsystemWithChildrenKeepsSegmentPath() {
+        List<Node> roots = one(""
+                + "menus:\n"
+                + "  - title: 子系统甲\n"
+                + "    path: subA\n"
+                + "    isFrame: true\n"
+                + "    children:\n"
+                + "      - {title: 页一, path: p1, component: /views/suba/one/index.vue}\n"
+                + "      - {title: 页二, path: p2, component: /views/suba/two/index.vue}\n");
+        Assert.assertTrue(Boolean.TRUE.equals(roots.get(0).isFrame));
+        validate(roots);
+    }
+
+    /** 子系统形态外链 path 写成 URL ⇒ 拒（带 children 的 path 必须单段，前端按首段识别）。 */
+    @Test
+    public void externalSubsystemWithUrlPathMustThrow() {
+        List<Node> roots = one(""
+                + "menus:\n"
+                + "  - title: 子系统甲\n"
+                + "    path: 'https://example.com/sub'\n"
+                + "    isFrame: true\n"
+                + "    children:\n"
+                + "      - {title: 页一, path: p1, component: /views/suba/one/index.vue}\n");
+        assertThrowsContains(() -> validate(roots), "path 非单段英文标识");
+    }
+
+    /** 同节点两处声明 isFrame 都显式但不一致 ⇒ 归并 fail-fast（双方都声明才算冲突）。 */
+    @Test
+    public void conflictingIsFrameOnSameNodeMustFailFast() {
+        List<Node> first = one(""
+                + "menus:\n"
+                + "  - title: 导航甲\n"
+                + "    path: navA\n"
+                + "    children:\n"
+                + "      - {title: 页一, path: 'https://example.com/a', isFrame: false}\n");
+        List<Node> second = one(""
+                + "menus:\n"
+                + "  - title: 导航甲\n"
+                + "    path: navA\n"
+                + "    children:\n"
+                + "      - {title: 页一, path: 'https://example.com/a', isFrame: true}\n");
+        assertThrowsContains(() -> MenuDeclaration.mergeAll(wrap(first, second)), "isFrame");
+    }
+
+    /** 正对照：一方缺省以另一方为准（并集语义），归并不炸且字段落入。 */
+    @Test
+    public void isFrameOneSideDefaultMergesWithoutConflict() {
+        List<Node> first = one(""
+                + "menus:\n"
+                + "  - title: 导航甲\n"
+                + "    path: navA\n"
+                + "    children:\n"
+                + "      - {title: 页一, path: 'https://example.com/a'}\n");
+        List<Node> second = one(""
+                + "menus:\n"
+                + "  - title: 导航甲\n"
+                + "    path: navA\n"
+                + "    children:\n"
+                + "      - {title: 页一, path: 'https://example.com/a', isFrame: true}\n");
+        List<Node> merged = MenuDeclaration.mergeAll(wrap(second, first));
+        Assert.assertTrue("并集归并应保留声明方 isFrame",
+                Boolean.TRUE.equals(merged.get(0).children.get(0).isFrame));
+        validate(merged);
+    }
+
+    /** cloneTree 腿：归并新命中的 topnav 深拷贝必须带上 isFrame（跨份声明对象隔离不丢字段）。 */
+    @Test
+    public void cloneTreeCarriesIsFrame() {
+        List<Node> first = one(""
+                + "menus:\n"
+                + "  - title: 导航甲\n"
+                + "    path: navA\n"
+                + "    children:\n"
+                + "      - {title: 页一, path: p1, component: /views/one/index.vue}\n");
+        List<Node> second = one(""
+                + "menus:\n"
+                + "  - title: 外链导航\n"
+                + "    path: navLink\n"
+                + "    isFrame: true\n"
+                + "    children:\n"
+                + "      - {title: 页一, path: p1, component: /views/link/index.vue}\n");
+        List<Node> merged = MenuDeclaration.mergeAll(wrap(first, second));
+        Assert.assertEquals("归并应产出两棵 topnav", 2, merged.size());
+        Assert.assertTrue("clone 进来的外链导航必须带 isFrame",
+                Boolean.TRUE.equals(merged.get(1).isFrame));
+        validate(merged);
+    }
+
 }
