@@ -284,7 +284,11 @@ public class JsonUtil {
                 DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss"),
                 DateTimeFormatter.ofPattern("yyyy/MM/dd"),
                 DateTimeFormatter.ofPattern("yyyyMMddHHmmss"),
-                DateTimeFormatter.ofPattern("yyyyMMdd")
+                DateTimeFormatter.ofPattern("yyyyMMdd"),
+                // ISO-8601 无时区形态（2026-12-09 加法追加，MDM 组织同步日期值实测：
+                // "2021-08-16T13:54:19"；追加在队尾，既有格式的优先级不变）
+                DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss"),
+                DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS")
         );
 
         @Override
@@ -301,6 +305,12 @@ public class JsonUtil {
             // 2️⃣ 字符串
             if (token == JsonToken.VALUE_STRING) {
                 String text = p.getText().trim();
+                // 2.0 剥首尾成对引号（2026-12-09 加法兜底：MDM 同步的属性值实测出现自带一层
+                // JSON 引号的形态，如 ""2021-08-16T13:54:19""——原先整条解析链被引号打崩；
+                // 只影响原本必然解析失败的输入，既有无引号行为零变化）
+                while (text.length() > 1 && text.charAt(0) == '"' && text.charAt(text.length() - 1) == '"') {
+                    text = text.substring(1, text.length() - 1).trim();
+                }
                 if (text.isEmpty()) {
                     return null;
                 }
