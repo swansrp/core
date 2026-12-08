@@ -73,7 +73,10 @@ public class AuthAdminGateConventionTest {
             "src/main/java/com/bidr/authorization/controller/admin/AdminMenuController.java",
             "src/main/java/com/bidr/authorization/controller/admin/AdminPartnerController.java",
             "src/main/java/com/bidr/authorization/controller/admin/AcTenantPortalController.java",
-            "src/main/java/com/bidr/authorization/controller/login/PasswordController.java"));
+            "src/main/java/com/bidr/authorization/controller/login/PasswordController.java",
+            // 2026-12-08（用户拍板「改守卫，认平台闸」）：3444befb 给角色-用户绑定面补了平台闸——
+            // 该面改为平台级动作（租户管理员不再可维护角色绑定），清单同步迁入挂闸侧
+            "src/main/java/com/bidr/authorization/controller/admin/AdminRoleUserBindController.java"));
 
     /**
      * 056b471c 有意摘除 AuthAdmin 的 controller（防回填清单）：用户/角色/分组/绑定面已开放给
@@ -82,7 +85,6 @@ public class AuthAdminGateConventionTest {
      */
     private static final List<String> AUTH_UNGATED_CONTROLLERS = Collections.unmodifiableList(Arrays.asList(
             "src/main/java/com/bidr/authorization/controller/admin/AdminUserRoleBindController.java",
-            "src/main/java/com/bidr/authorization/controller/admin/AdminRoleUserBindController.java",
             "src/main/java/com/bidr/authorization/controller/admin/AdminUserMenuBindController.java",
             "src/main/java/com/bidr/authorization/controller/admin/AdminUserDeptBindController.java",
             "src/main/java/com/bidr/authorization/controller/admin/AdminRoleController.java",
@@ -254,7 +256,7 @@ public class AuthAdminGateConventionTest {
     }
 
     /**
-     * 腿 2（auth 点名双清单，2026-10-20 随 056b471c 改写）：仍挂闸 8 条防误摘、摘除 9 条防回填；
+     * 腿 2（auth 点名双清单，2026-10-20 随 056b471c 改写；2026-12-08 3444befb 后改 9 挂／8 摘）：仍挂闸 9 条防误摘、摘除 8 条防回填；
      * GroupBind/GroupUserBind/AcTenantPortal 另断言 AuthLogin 反向豁免针仍在
      * （豁免被误删＝本人端点 403，同样是契约破坏）。
      */
