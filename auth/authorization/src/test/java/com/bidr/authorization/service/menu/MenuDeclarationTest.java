@@ -669,16 +669,19 @@ public class MenuDeclarationTest {
         assertThrowsContains(() -> validate(roots), "叶子外链 path 必须是完整 http(s) URL");
     }
 
-    /** 外链节点声明 component ⇒ 拒（外链不解析为本地页面，component 语义冲突）。 */
+    /** 站内新页签形态（2026-12-08）：component＋isFrame 合法——点击走前端 router 新开标签。 */
     @Test
-    public void externalNodeWithComponentMustThrow() {
+    public void internalLeafWithComponentAndIsFrameAllowed() {
         List<Node> roots = one(""
                 + "menus:\n"
                 + "  - title: 导航甲\n"
                 + "    path: navA\n"
                 + "    children:\n"
                 + "      - {title: 页一, path: p1, component: /views/one/index.vue, isFrame: true}\n");
-        assertThrowsContains(() -> validate(roots), "外链节点不得声明 component");
+        validate(roots);
+        Node leaf = roots.get(0).children.get(0);
+        Assert.assertTrue("isFrame 声明须保留（前端据此新页签打开）", Boolean.TRUE.equals(leaf.isFrame));
+        Assert.assertEquals("站内新页签仍需 component 解析路由", "/views/one/index.vue", leaf.component);
     }
 
     /** 正对照：子系统形态外链（带 children、path 仍单段）放行——子页新页签落地首个子页。 */

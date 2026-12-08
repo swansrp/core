@@ -21,7 +21,8 @@ import java.util.regex.Pattern;
  * 可选 appCode 键＝归属子系统（ac_subsystem.app_code，声明即随船种列；缺省 null＝平台自身），
  * 判重/合并维度含 app_code——跨 app 同 path 不复用锚点（同 appCode 才算同一锚点）；
  * 校验＝component 全局唯一（非空者）＋同父 title 唯一＋path 单段合法＋appCode 列宽
- * ＋外链（isFrame）专项（叶子必 URL、外链不声明 component）——冲突即抛，配置错误开发期炸。
+ * ＋外链（isFrame）专项（叶子两形态：URL 直开＝path 完整 http(s) URL 且无 component；
+ * 站内新页签＝component＋单段 path，点击走前端 router 新开标签）——冲突即抛，配置错误开发期炸。
  * Copyright: Copyright (c) 2026 Company: Bidr Ltd.
  *
  * @author Sharp
@@ -293,8 +294,9 @@ public final class MenuDeclaration {
         if (node.title == null || node.title.length() > TITLE_MAX) {
             throw declError(node.source, "title 缺省或超宽 " + TITLE_MAX + "：" + node);
         }
-        // path 形态：叶子外链＝完整 http(s) URL；其余（含子系统形态外链，path 仍单段）＝单段英文标识。
-        // 声明了 component 的外链不进 URL 分流（让位给下面的「外链不得声明 component」专项，报错不误导）
+        // path 形态：叶子外链两形态——① URL 直开＝完整 http(s) URL 且无 component；
+        // ② 站内新页签（2026-12-08 补）＝component＋单段 path，点击走前端 router.resolve 新开标签。
+        // 其余（含子系统形态外链，path 仍单段）＝单段英文标识。
         boolean externalLeaf = Boolean.TRUE.equals(node.isFrame) && node.children.isEmpty() && !node.hasComponent();
         if (externalLeaf) {
             if (!URL_PATTERN.matcher(node.path).matches() || node.path.length() > PATH_MAX) {
@@ -311,10 +313,8 @@ public final class MenuDeclaration {
         if (node.appCode != null && node.appCode.length() > APP_CODE_MAX) {
             throw declError(node.source, "appCode 超宽 " + APP_CODE_MAX + "：" + node);
         }
-        // 外链专项：不解析为本地页面 ⇒ 不得声明 component；叶子/子系统两形态的 path 已在上面分流校验
-        if (Boolean.TRUE.equals(node.isFrame) && node.hasComponent()) {
-            throw declError(node.source, "外链节点不得声明 component（不解析为本地页面）：" + node);
-        }
+        // 外链专项（2026-12-08 增站内新页签形态）：isFrame＋component＝合法——前端对非 URL path
+        // 走 router.resolve 后 window.open 新页签；仅「既无 component 又无 children 且非 isFrame」才报空挂。
         if (node.hasComponent()) {
             if (node.component.length() > COMPONENT_MAX) {
                 throw declError(node.source, "component 超宽 " + COMPONENT_MAX + "：" + node);
