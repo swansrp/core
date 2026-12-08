@@ -131,7 +131,8 @@ public class LoginController {
     @RequestMapping(value = "/register", method = RequestMethod.POST)
     @CaptchaVerify("REGISTER_CAPTCHA")
     public LoginRes register(@Validated LoginReq req) {
-        LoginRes res = loginService.register(req.getLoginId(), req.getPassword(), req.getTenantCode());
+        LoginRes res = loginService.register(req.getLoginId(), req.getPassword(), req.getName(),
+                req.getPhoneNumber(), req.getTenantCode());
         afterLogin(res);
         return res;
     }

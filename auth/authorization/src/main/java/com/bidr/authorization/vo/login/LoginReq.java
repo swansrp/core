@@ -32,4 +32,10 @@ public class LoginReq implements ICaptchaVerificationReq {
 
     @ApiModelProperty(value = "租户码（自助注册模式=tenant 时必填，open 模式选填）")
     private String tenantCode;
+
+    @ApiModelProperty(value = "姓名（自助注册填中文姓名；密码登录忽略）")
+    private String name;
+
+    @ApiModelProperty(value = "手机号（自助注册选填；密码登录忽略）")
+    private String phoneNumber;
 }

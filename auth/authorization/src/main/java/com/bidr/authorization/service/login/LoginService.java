@@ -142,6 +142,21 @@ public interface LoginService {
     LoginRes register(String loginId, String password, String tenantCode);
 
     /**
+     * 用户名密码注册（带姓名/手机号）：自助注册新入口。
+     * name 非空时必须为含中文的姓名（2-20 字，落 ac_user.name）；phoneNumber 非空时必须为
+     * 合法手机号。二者都留空时行为与 {@link #register(String, String, String)} 完全一致
+     * （姓名落登录名），旧调用方零影响。租户语义同上。
+     *
+     * @param loginId     用户名
+     * @param password    密码
+     * @param name        姓名（可空；非空须含中文、2-20 字）
+     * @param phoneNumber 手机号（可空；非空须 1[3-9] 开头 11 位）
+     * @param tenantCode  租户码（可空）
+     * @return 登录返回信息
+     */
+    LoginRes register(String loginId, String password, String name, String phoneNumber, String tenantCode);
+
+    /**
      * 用户名密码邮箱注册.
      *
      * @param loginId  用户名

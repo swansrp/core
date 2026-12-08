@@ -98,6 +98,10 @@ public enum AccountErrCode implements ErrCode {
 
     AC_PARTNER_HAS_SUBSYSTEM(1041, "该渠道已绑定子系统, 不能删除"),
 
+    AC_REGISTER_NAME_INVALID(1042, "姓名须包含中文且为 2-20 个字"),
+
+    AC_REGISTER_PHONE_INVALID(1043, "手机号格式不正确"),
+
     ;
 
     private final Integer errCode;

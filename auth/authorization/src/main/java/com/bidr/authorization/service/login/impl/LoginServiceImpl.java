@@ -275,6 +275,34 @@ public class LoginServiceImpl implements LoginService {
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
+    public LoginRes register(String userName, String password, String name, String phoneNumber, String tenantCode) {
+        AcTenant tenant = assertRegisterAllowed(tenantCode);
+        // 姓名给了就必须合法；没给沿用旧语义（落登录名）——旧前端/旧调用方零影响
+        String effectiveName = userName;
+        if (name != null && !name.trim().isEmpty()) {
+            String trimmedName = name.trim();
+            Validator.assertMatch(trimmedName, ".*[\\u4e00-\\u9fa5].*", AccountErrCode.AC_REGISTER_NAME_INVALID);
+            Validator.assertTrue(trimmedName.length() >= 2 && trimmedName.length() <= 20,
+                    AccountErrCode.AC_REGISTER_NAME_INVALID);
+            effectiveName = trimmedName;
+        }
+        String effectivePhone = null;
+        if (phoneNumber != null && !phoneNumber.trim().isEmpty()) {
+            effectivePhone = phoneNumber.trim();
+            Validator.assertMatch(effectivePhone, "1[3-9]\\d{9}", AccountErrCode.AC_REGISTER_PHONE_INVALID);
+            // phone_number 仅普通索引——同号多账号会让手机号登录 selectOne 多行报错，注册侧先查重
+            Validator.assertNull(acUserService.getUserByPhoneNumber(effectivePhone),
+                    AccountErrCode.AC_PHONE_NUMBER_ALREADY_REGISTER);
+        }
+        AcUser user = acUserService.getUserByUserName(userName);
+        Validator.assertNull(user, AccountErrCode.AC_USER_ALREADY_EXISTED);
+        user = creatUserService.createUser(userName, password, effectiveName, effectivePhone, null, null);
+        bindRegisterTenant(user.getUserId(), tenant);
+        return buildLoginRes(user);
+    }
+
+    @Override
     public LoginRes registerWithEmail(String userName, String password, String email) {
         // 语义是"注册"不是"登录"：同样过三态闸（closed 拒；tenant 态无码拒），防成 closed 态的漏网建号口
         AcTenant tenant = assertRegisterAllowed(null);
