@@ -1,5 +1,8 @@
 oss:
   endpoint:
+  # 公网出口链接前缀（可选，形如 https://www.bidr.com.cn/oss）：配置后上传/预签名等出口链接统一改写为公网形态，
+  # 网关侧需把该前缀代理到 endpoint 并还原 Host（剥 /oss 前缀，SigV4 签名不受影响）；空=不改写（纯内网现场）
+  public-url:
   bucket:
   appKey:
   appSecret:

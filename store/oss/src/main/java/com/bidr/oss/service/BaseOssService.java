@@ -37,6 +37,13 @@ public abstract class BaseOssService implements ObjectStorageService {
     protected String endpoint;
     @Value("${oss.bucket}")
     protected String bucketName;
+    /**
+     * 公网出口链接前缀（形如 https://www.bidr.com.cn/oss）：配置后出口链接统一改写为公网形态，
+     * 网关侧剥 /oss 前缀并还原 Host=endpoint（SigV4 签名校验的是还原后的 endpoint 视角，不受改写影响）。
+     * 空=不改写（纯内网现场默认态）
+     */
+    @Value("${oss.public-url:}")
+    protected String publicUrl;
     @Resource
     private SaObjectStorageService saObjectStorageService;
 

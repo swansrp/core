@@ -40,7 +40,7 @@ public class OssMinioServiceImpl extends BaseOssService {
 
     @Override
     public String buildAccessUrl(String objectName) {
-        return endpoint + OssConst.SEP + bucketName + OssConst.SEP + objectName;
+        return toPublic(endpoint + OssConst.SEP + bucketName + OssConst.SEP + objectName);
     }
 
     @Override
@@ -55,7 +55,7 @@ public class OssMinioServiceImpl extends BaseOssService {
         String url = buildAccessUrl(objectName);
         SaObjectStorage oss = record(objectName, type, url, file.getSize());
         UploadRes uploadRes = buildUploadVO(oss);
-        uploadRes.setUrl(minioTemplate.getObjectLink(oss.getKey()));
+        uploadRes.setUrl(toPublic(minioTemplate.getObjectLink(oss.getKey())));
         return uploadRes;
     }
 
@@ -135,8 +135,21 @@ public class OssMinioServiceImpl extends BaseOssService {
         if (fileName != null && !fileName.isEmpty()) {
             query.put("response-content-disposition", inline ? inlineDisposition(fileName) : contentDisposition(fileName));
         }
-        return query.isEmpty()
+        return toPublic(query.isEmpty()
                 ? minioTemplate.getObjectLink(bucketName, key, expires, TimeUnit.SECONDS)
-                : minioTemplate.getObjectLink(bucketName, key, expires, TimeUnit.SECONDS, query);
+                : minioTemplate.getObjectLink(bucketName, key, expires, TimeUnit.SECONDS, query));
+    }
+
+    /**
+     * 出口链接公网化：oss.public-url 配置时把 endpoint 形态链接改写为公网入口形态。
+     * 仅换 scheme+host+加前缀，预签名查询串原样保留——MinIO 收到的是网关还原后的
+     * endpoint 视角（Host=endpoint、路径剥回 /bucket/key），签名校验不受改写影响（已实测）；
+     * {@link #getKey} 按 bucket 路径段反解析，改写前后两种形态均兼容。
+     */
+    private String toPublic(String link) {
+        if (publicUrl == null || publicUrl.isEmpty()) {
+            return link;
+        }
+        return link.replace(endpoint, publicUrl);
     }
 }
