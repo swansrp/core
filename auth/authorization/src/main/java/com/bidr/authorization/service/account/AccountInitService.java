@@ -84,8 +84,12 @@ public class AccountInitService {
             user.setCustomerNumber(account.getId());
             changed = true;
         }
+        // 部门绑定修复（2026-12-14 生产实证）：不能只按 dept_id 差异触发——dept_id 可能已被其他
+        // 路径（登录写回/后台改人）改成主数据的新部门，而 ac_user_dept 从未建过绑定，此时旧判定
+        // 永远认为"部门没变"，缺失绑定不会自愈。updateDept 对 (user, 当前部门) 绑定已存在会直接
+        // 返回，故无条件调用即可幂等补齐缺失绑定，已一致的账号零写入。
+        userInfoService.updateDept(account, user);
         if (!FuncUtil.equals(account.getDepartment(), user.getDeptId())) {
-            userInfoService.updateDept(account, user);
             user.setDeptId(account.getDepartment());
             changed = true;
         }

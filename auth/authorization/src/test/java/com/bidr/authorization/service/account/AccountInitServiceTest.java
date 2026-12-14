@@ -20,7 +20,8 @@ import static org.junit.Assert.assertSame;
 /**
  * Title: AccountInitServiceTest
  * Description: 组织同步落库到 ac_user 的身份字段跟随（2026-11-11 用户批「重新登录后名字/头像不换」）：
- * 已存在用户的 name/avatar 必须随 ac_account 主数据更新；空值/同值不写，部门变化仍走 updateDept。
+ * 已存在用户的 name/avatar 必须随 ac_account 主数据更新；空值/同值不写；updateDept 无条件调用
+ * （部门一致时用于补齐缺失的 ac_user_dept 绑定，内部对已存在绑定直接返回），部门变化时才写 dept_id。
  * Copyright: Copyright (c) 2026 Company: Bidr Ltd.
  *
  * @author Sharp
@@ -41,7 +42,7 @@ public class AccountInitServiceTest {
         Mockito.when(accountService.selectActive()).thenReturn(Collections.emptyList());
     }
 
-    /** 身份源改名/换头像 ⇒ 已存在 ac_user 的 name/avatar 一次写回（部门未变不碰 updateDept） */
+    /** 身份源改名/换头像 ⇒ 已存在 ac_user 的 name/avatar 一次写回（部门未变也走 updateDept 补绑定，但不写 dept_id） */
     @Test
     public void syncsNameAndAvatarForExistingUser() {
         AcAccount account = account("A1", "张三", "http://a/1.png", "D1");
@@ -54,11 +55,11 @@ public class AccountInitServiceTest {
         Mockito.verify(acUserService, Mockito.times(1)).updateById(captor.capture());
         assertEquals("张三", captor.getValue().getName());
         assertEquals("http://a/1.png", captor.getValue().getAvatar());
-        Mockito.verify(userInfoService, Mockito.never())
-                .updateDept(Mockito.any(AcAccount.class), Mockito.any(AcUser.class));
+        assertEquals("D1", captor.getValue().getDeptId());
+        Mockito.verify(userInfoService, Mockito.times(1)).updateDept(account, user);
     }
 
-    /** 同值不写：身份字段没变 ⇒ 不产生 updateById（避免每次同步全量刷 update_at） */
+    /** 同值不写：身份字段没变 ⇒ 不产生 updateById（避免每次同步全量刷 update_at），但仍尝试补绑定 */
     @Test
     public void skipsUpdateWhenProfileUnchanged() {
         AcAccount account = account("A1", "张三", "http://a/1.png", "D1");
@@ -68,6 +69,7 @@ public class AccountInitServiceTest {
         service.accountSyncUser(Arrays.asList(account));
 
         Mockito.verify(acUserService, Mockito.never()).updateById(Mockito.any(AcUser.class));
+        Mockito.verify(userInfoService, Mockito.times(1)).updateDept(account, user);
     }
 
     /** 身份源半拉子快照（name/pictureLink 为空）不覆盖已有姓名/头像 */
@@ -80,6 +82,7 @@ public class AccountInitServiceTest {
         service.accountSyncUser(Arrays.asList(account));
 
         Mockito.verify(acUserService, Mockito.never()).updateById(Mockito.any(AcUser.class));
+        Mockito.verify(userInfoService, Mockito.times(1)).updateDept(account, user);
         assertEquals("张三", user.getName());
         assertEquals("http://a/old.png", user.getAvatar());
     }
@@ -101,12 +104,29 @@ public class AccountInitServiceTest {
         service.accountSyncUser(Arrays.asList(account));
 
         Mockito.verify(createUserService, Mockito.never()).createUser(Mockito.any(AcAccount.class));
+        Mockito.verify(userInfoService, Mockito.times(1)).updateDept(account, existing);
         ArgumentCaptor<AcUser> captor = ArgumentCaptor.forClass(AcUser.class);
         Mockito.verify(acUserService, Mockito.times(1)).updateById(captor.capture());
         assertEquals("MDM-1", captor.getValue().getCustomerNumber());
         assertEquals("张三", captor.getValue().getName());
         assertEquals("http://a/1.png", captor.getValue().getAvatar());
         assertEquals("D2", captor.getValue().getDeptId());
+    }
+
+    /**
+     * 绑定缺失自愈（2026-12-14 生产实证：用户 dept_id 已被改成主数据新部门、但 ac_user_dept 从未
+     * 建过该部门绑定）——部门比对虽一致，updateDept 仍必须被调用以补建绑定，且不产生多余 updateById。
+     */
+    @Test
+    public void repairsMissingDeptBindingWhenDeptUnchanged() {
+        AcAccount account = account("A1", "张三", "http://a/1.png", "D2");
+        AcUser user = user("A1", "张三", "http://a/1.png", "D2");
+        Mockito.when(acUserService.getByCustomerNumber("A1")).thenReturn(user);
+
+        service.accountSyncUser(Arrays.asList(account));
+
+        Mockito.verify(userInfoService, Mockito.times(1)).updateDept(account, user);
+        Mockito.verify(acUserService, Mockito.never()).updateById(Mockito.any(AcUser.class));
     }
 
     /** 部门变化仍沿用原口径：updateDept + 同一次 updateById 带上新部门与身份字段 */
