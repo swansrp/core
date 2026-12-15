@@ -1,6 +1,9 @@
 package com.bidr.llm.agent.conversation;
 
-import com.bidr.platform.redis.service.RedisService;
+import com.bidr.llm.agent.conversation.dao.entity.AgentConversationEntity;
+import com.bidr.llm.agent.conversation.dao.entity.AgentConversationFolderEntity;
+import com.bidr.llm.agent.conversation.dao.repository.AgentConversationFolderRepository;
+import com.bidr.llm.agent.conversation.dao.repository.AgentConversationRepository;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.model.chat.ChatModel;
@@ -14,10 +17,11 @@ import java.util.*;
 
 /**
  * Title: AgentConversationService
- * Description: agent 通用历史对话 Redis 存储（自 ChatBiConversationService 上提，业务零绑定）——
- * 按访问人建 zset 索引（member=conversationId，score=最近活跃时间），整条对话 JSON 存独立 key，
- * 保留天数经 {@link AgentConversationRetentionProvider} SPI 按 agentCode 认领制注入
- * （无认领/非法回落 10 天），超期由 Redis TTL 自动清理，每次追加消息同步续期（滚动窗口）。
+ * Description: agent 通用历史对话 MySQL 存储（自 ChatBiConversationService 上提，业务零绑定）——
+ * 对话正文/项目落 MySQL（按人隔离），保留天数经 {@link AgentConversationRetentionProvider} SPI
+ * 按 agentCode 认领制注入（无认领/非法回落 30 天）；到期不再物理删除，而是按最后修改时间
+ * {@code update_at} 做筛选（置顶对话不参与时间筛选）；删除为软删 {@code status=deleted}，
+ * 保留完整数据供回归分析。
  * <p>
  * 对话按统一注册中心 agentCode 归组：列表默认跨 agent 聚合（前端历史统一展示），
  * 可按 agentCode 过滤。业务恢复渲染负载走消息 {@link AgentConversationMessage#getExt()}，
@@ -25,7 +29,7 @@ import java.util.*;
  * 写入时机：用户提问即存（{@link #appendUser}，新对话在此创建并返回 id），
  * 助手回复由业务链路收口时补写（{@link #appendAssistant}）。
  * 与轨迹存储同理：读-改-写有丢更新窗口，写路径保留 synchronized；
- * 对话是辅助链路，未接入 Redis 或异常只记日志不打断业务主流程。
+ * 对话是辅助链路，存储异常只记日志不打断业务主流程。
  * </p>
  *
  * @author Sharp
@@ -56,31 +60,15 @@ public class AgentConversationService {
      */
     private static final int DEFAULT_RETENTION_DAYS = 30;
 
-    /**
-     * 对话正文 key 前缀：llm:agent:conversation:{conversationId}
-     */
-    private static final String KEY_DETAIL = "llm:agent:conversation:";
-
-    /**
-     * 访问人索引 key 前缀：llm:agent:conversation:index:{operator}（zset，score=updateTime）
-     */
-    private static final String KEY_INDEX = "llm:agent:conversation:index:";
-
-    /**
-     * 置顶对话持久索引前缀：llm:agent:conversation:pinned:{operator}（zset，无 TTL）
-     * ——普通索引整体会随保留期过期，置顶对话必须另持一条不过期的索引，避免被后台清理带掉。
-     */
-    private static final String KEY_PINNED_INDEX = "llm:agent:conversation:pinned:";
-
-    /**
-     * 访问人对话项目清单 key 前缀：llm:agent:conversation:folders:{operator}（JSON 数组，无 TTL）
-     */
-    private static final String KEY_FOLDERS = "llm:agent:conversation:folders:";
+    /** 毫秒/天换算 */
+    private static final long DAY_MILLIS = 24L * 3600 * 1000;
 
     /** 项目名称长度上限 */
     private static final int FOLDER_NAME_MAX_CHARS = 30;
 
-    private final ObjectProvider<RedisService> redisProvider;
+    private final AgentConversationRepository conversationRepository;
+
+    private final AgentConversationFolderRepository folderRepository;
 
     private final ObjectProvider<AgentConversationRetentionProvider> retentionProvider;
 
@@ -103,17 +91,19 @@ public class AgentConversationService {
     /** 摘要线程池外的守护线程命名前缀（一次一轮，量小，无需池化） */
     private static final String TITLE_THREAD_PREFIX = "conversation-title-";
 
-    public AgentConversationService(ObjectProvider<RedisService> redisProvider,
+    public AgentConversationService(AgentConversationRepository conversationRepository,
+                                    AgentConversationFolderRepository folderRepository,
                                     ObjectProvider<AgentConversationRetentionProvider> retentionProvider,
                                     ObjectProvider<AgentConversationLinkSink> linkProvider) {
-        this.redisProvider = redisProvider;
+        this.conversationRepository = conversationRepository;
+        this.folderRepository = folderRepository;
         this.retentionProvider = retentionProvider;
         this.linkProvider = linkProvider;
     }
 
     /**
      * 追加用户提问（提问即存）：conversationId 为空则创建新对话（标题=首问摘要），
-     * 返回实际对话 id（调用方回传前端续接）。未接入 Redis 时仍返回对话 id（本轮不落盘）
+     * 返回实际对话 id（调用方回传前端续接）；落库失败时仍返回对话 id（仅不持久化）
      */
     public synchronized String appendUser(String agentCode, String conversationId, String operator,
                                           String content, Map<String, Object> ext) {
@@ -122,8 +112,10 @@ public class AgentConversationService {
             conversation = new AgentConversation();
             conversation.setConversationId(UUID.randomUUID().toString());
             conversation.setAgentCode(StringUtils.hasText(agentCode) ? agentCode.trim() : null);
-            conversation.setOperator(StringUtils.hasText(operator) ? operator : DEFAULT_OPERATOR);
+            conversation.setOperator(normalizeOperator(operator));
             conversation.setTitle(truncate(content));
+            conversation.setStatus(AgentConversation.STATUS_ACTIVE);
+            conversation.setPinned(false);
             conversation.setCreateTime(System.currentTimeMillis());
         }
         append(conversation, message("user", content, "done", ext));
@@ -139,7 +131,7 @@ public class AgentConversationService {
                                                String status, Map<String, Object> ext) {
         AgentConversation conversation = getConversation(conversationId);
         if (conversation == null) {
-            // 对话正文已过期（TTL 先到）或 id 非法：放弃本轮回复，不重建（避免凭空造出无提问的对话）
+            // 对话已过期（超出保留期筛选范围）或 id 非法：放弃本轮回复，不重建（避免凭空造出无提问的对话）
             log.debug("追加助手回复时对话不存在, conversationId={}", conversationId);
             return null;
         }
@@ -310,7 +302,7 @@ public class AgentConversationService {
 
     /**
      * 历史对话列表（新→旧）：默认按访问人隔离只看本人；跨 agent 聚合，agentCode 非空则过滤单 agent。
-     * 列表视图不带消息明细；索引里正文已过期的成员（TTL 先到）顺手清掉
+     * 列表视图不带消息明细；超出保留期筛选范围的行不出现在结果中（库内仍保留供分析）
      */
     public List<AgentConversation> listConversations(String operator, String agentCode) {
         return listConversations(operator, agentCode, false);
@@ -325,67 +317,34 @@ public class AgentConversationService {
      * </ul>
      */
     public List<AgentConversation> listConversations(String operator, String agentCode, boolean allScope) {
-        RedisService redis = redisProvider.getIfAvailable();
-        if (redis == null) {
+        long now = System.currentTimeMillis();
+        // SQL 级先用全局最大保留天数预筛（置顶始终放行），再在服务层按各 agentCode 精确筛选
+        Date minUpdateAt = new Date(now - maxRetentionDays() * DAY_MILLIS);
+        List<AgentConversationEntity> rows;
+        try {
+            rows = conversationRepository.listCandidates(normalizeOperator(operator),
+                    StringUtils.hasText(agentCode) ? agentCode.trim() : null, allScope, minUpdateAt);
+        } catch (Exception e) {
+            log.warn("查询历史对话列表失败, operator={}, error={}", operator, e.getMessage());
             return new ArrayList<>();
         }
-        List<String> indexKeys = new ArrayList<>();
-        List<String> pinnedIndexKeys = new ArrayList<>();
-        if (allScope) {
-            Set<String> scanned = redis.keysByPattern(KEY_INDEX + "*");
-            if (scanned != null) {
-                indexKeys.addAll(scanned);
-            }
-            Set<String> scannedPinned = redis.keysByPattern(KEY_PINNED_INDEX + "*");
-            if (scannedPinned != null) {
-                pinnedIndexKeys.addAll(scannedPinned);
-            }
-        } else {
-            String op = normalizeOperator(operator);
-            indexKeys.add(KEY_INDEX + op);
-            pinnedIndexKeys.add(KEY_PINNED_INDEX + op);
+        if (rows == null || rows.isEmpty()) {
+            return new ArrayList<>();
         }
-        // 普通索引（可过期）∪ 置顶索引（持久）：置顶对话即使普通索引过期也仍能被列出
-        Map<String, Set<String>> keyMembers = new LinkedHashMap<>();
-        Set<String> allIds = new LinkedHashSet<>();
-        for (String key : indexKeys) {
-            Set<String> ids = redis.zSetRange(key, 0, -1, String.class);
-            if (ids != null && !ids.isEmpty()) {
-                keyMembers.put(key, new LinkedHashSet<>(ids));
-                allIds.addAll(ids);
-            }
-        }
-        for (String key : pinnedIndexKeys) {
-            Set<String> ids = redis.zSetRange(key, 0, -1, String.class);
-            if (ids != null && !ids.isEmpty()) {
-                keyMembers.put(key, new LinkedHashSet<>(ids));
-                allIds.addAll(ids);
-            }
-        }
+        Map<String, Integer> retentionCache = new HashMap<>();
         List<AgentConversation> result = new ArrayList<>();
-        Set<String> stale = new HashSet<>();
-        for (String conversationId : allIds) {
-            AgentConversation conversation = getConversation(conversationId);
-            if (conversation == null) {
-                stale.add(conversationId);
+        for (AgentConversationEntity entity : rows) {
+            if (entity == null || !AgentConversation.STATUS_ACTIVE.equals(entity.getStatus())) {
                 continue;
             }
-            if (StringUtils.hasText(agentCode) && !agentCode.trim().equals(conversation.getAgentCode())) {
+            if (!"1".equals(entity.getPinned()) && expired(entity, now, retentionCache)) {
                 continue;
             }
-            result.add(listView(conversation));
+            result.add(listView(entity));
         }
-        if (!stale.isEmpty()) {
-            for (Map.Entry<String, Set<String>> entry : keyMembers.entrySet()) {
-                Set<String> toRemove = new HashSet<>(entry.getValue());
-                toRemove.retainAll(stale);
-                if (!toRemove.isEmpty()) {
-                    redis.zSetRemoveBySet(entry.getKey(), toRemove);
-                }
-            }
-        }
-        // 显式按最近活跃倒序（新→旧），不依赖 zset 返回顺序（跨索引聚合时无序可言）
-        result.sort(Comparator.comparingLong(AgentConversation::getUpdateTime).reversed());
+        // 显式按最近活跃倒序（新→旧）
+        result.sort(Comparator.comparingLong((AgentConversation c) ->
+                c.getUpdateTime() == null ? 0L : c.getUpdateTime()).reversed());
         return result;
     }
 
@@ -393,13 +352,17 @@ public class AgentConversationService {
         if (!StringUtils.hasText(conversationId)) {
             return null;
         }
-        RedisService redis = redisProvider.getIfAvailable();
-        if (redis == null) {
-            return null;
-        }
         try {
-            String json = redis.get(KEY_DETAIL + conversationId, String.class);
-            return json == null ? null : objectMapper.readValue(json, AgentConversation.class);
+            AgentConversationEntity entity = conversationRepository.findByConversationId(conversationId);
+            if (entity == null || !AgentConversation.STATUS_ACTIVE.equals(entity.getStatus())
+                    || (StringUtils.hasText(entity.getValid()) && !"1".equals(entity.getValid()))) {
+                return null;
+            }
+            if (!"1".equals(entity.getPinned())
+                    && expired(entity, System.currentTimeMillis(), new HashMap<>())) {
+                return null;
+            }
+            return toModel(entity);
         } catch (Exception e) {
             log.warn("读取历史对话失败, conversationId={}, error={}", conversationId, e.getMessage());
             return null;
@@ -417,18 +380,15 @@ public class AgentConversationService {
         if (!conversation.getOperator().equals(StringUtils.hasText(operator) ? operator : DEFAULT_OPERATOR)) {
             throw new IllegalArgumentException("只能删除自己的对话");
         }
-        RedisService redis = redisProvider.getIfAvailable();
-        if (redis == null) {
-            return;
+        try {
+            conversationRepository.markDeleted(conversationId);
+        } catch (Exception e) {
+            log.warn("删除历史对话失败, conversationId={}, error={}", conversationId, e.getMessage());
         }
-        redis.delete(KEY_DETAIL + conversationId);
-        String op = normalizeOperator(conversation.getOperator());
-        redis.zSetRemoveBySet(KEY_INDEX + op, Collections.singleton(conversationId));
-        redis.zSetRemove(KEY_PINNED_INDEX + op, conversationId);
     }
 
     /**
-     * 重命名历史对话（仅本人）：只改标题，不推动 updateTime（避免改名把条目顶到最前）
+     * 重命名历史对话（仅本人）：只改标题；update_at 由 BasePO 审计列自动刷新
      */
     public synchronized AgentConversation renameConversation(String conversationId, String title, String operator) {
         AgentConversation conversation = requireOwned(conversationId, operator, "只能重命名自己的对话");
@@ -442,7 +402,7 @@ public class AgentConversationService {
     }
 
     /**
-     * 置顶 / 取消置顶（仅本人）：只改个人展示态，不推动 updateTime
+     * 置顶 / 取消置顶（仅本人）：只改个人展示态；update_at 由 BasePO 审计列自动刷新
      */
     public synchronized AgentConversation pinConversation(String conversationId, boolean pinned, String operator) {
         AgentConversation conversation = requireOwned(conversationId, operator, "只能操作自己的对话");
@@ -466,18 +426,17 @@ public class AgentConversationService {
 
     /** 当前访问人的对话项目清单（按创建序返回；前端按项目内对话最近活跃时间排序） */
     public List<AgentConversationFolder> listFolders(String operator) {
-        RedisService redis = redisProvider.getIfAvailable();
-        if (redis == null) {
-            return new ArrayList<>();
-        }
-        String json = redis.get(KEY_FOLDERS + normalizeOperator(operator), String.class);
-        if (!StringUtils.hasText(json)) {
-            return new ArrayList<>();
-        }
         try {
-            List<AgentConversationFolder> list = objectMapper.readValue(json,
-                    new TypeReference<List<AgentConversationFolder>>() { });
-            return list == null ? new ArrayList<>() : list;
+            List<AgentConversationFolderEntity> rows = folderRepository.listActive(normalizeOperator(operator));
+            List<AgentConversationFolder> result = new ArrayList<>();
+            if (rows != null) {
+                for (AgentConversationFolderEntity row : rows) {
+                    if (row != null) {
+                        result.add(toFolderModel(row));
+                    }
+                }
+            }
+            return result;
         } catch (Exception e) {
             log.warn("读取对话项目失败, operator={}, error={}", operator, e.getMessage());
             return new ArrayList<>();
@@ -487,7 +446,8 @@ public class AgentConversationService {
     /** 新建项目（仅本人空间内隔离；同名拒绝） */
     public synchronized AgentConversationFolder createFolder(String name, String operator) {
         String folderName = normalizeFolderName(name);
-        List<AgentConversationFolder> folders = listFolders(operator);
+        String op = normalizeOperator(operator);
+        List<AgentConversationFolder> folders = listFolders(op);
         for (AgentConversationFolder folder : folders) {
             if (folderName.equals(folder.getName())) {
                 throw new IllegalArgumentException("已存在同名项目：" + folderName);
@@ -496,16 +456,17 @@ public class AgentConversationService {
         AgentConversationFolder folder = new AgentConversationFolder();
         folder.setFolderId(UUID.randomUUID().toString());
         folder.setName(folderName);
+        folder.setStatus(AgentConversationFolder.STATUS_ACTIVE);
         folder.setCreateTime(System.currentTimeMillis());
-        folders.add(folder);
-        saveFolders(operator, folders);
+        folderRepository.insertFolder(toFolderEntity(op, folder));
         return folder;
     }
 
     /** 重命名项目 */
     public synchronized AgentConversationFolder renameFolder(String folderId, String name, String operator) {
         String folderName = normalizeFolderName(name);
-        List<AgentConversationFolder> folders = listFolders(operator);
+        String op = normalizeOperator(operator);
+        List<AgentConversationFolder> folders = listFolders(op);
         AgentConversationFolder target = null;
         for (AgentConversationFolder folder : folders) {
             if (folderId != null && folderId.equals(folder.getFolderId())) {
@@ -520,42 +481,22 @@ public class AgentConversationService {
             throw new IllegalArgumentException("项目不存在或已删除");
         }
         target.setName(folderName);
-        saveFolders(operator, folders);
+        folderRepository.updateFolder(toFolderEntity(op, target));
         return target;
     }
 
-    /** 删除项目：只删项目本身，项目内对话移出到未分组（不删对话） */
+    /** 删除项目：软删项目本身，项目内对话移出到未分组（不删对话） */
     public synchronized void deleteFolder(String folderId, String operator) {
         if (!StringUtils.hasText(folderId)) {
             return;
         }
-        List<AgentConversationFolder> folders = listFolders(operator);
-        boolean removed = folders.removeIf(folder -> folderId.equals(folder.getFolderId()));
-        if (!removed) {
-            return;
-        }
-        saveFolders(operator, folders);
-        RedisService redis = redisProvider.getIfAvailable();
-        if (redis == null) {
-            return;
-        }
         String op = normalizeOperator(operator);
-        Set<String> ids = new LinkedHashSet<>();
-        Set<String> regular = redis.zSetRange(KEY_INDEX + op, 0, -1, String.class);
-        if (regular != null) {
-            ids.addAll(regular);
+        AgentConversationFolderEntity target = folderRepository.findActive(op, folderId);
+        if (target == null) {
+            return;
         }
-        Set<String> pinned = redis.zSetRange(KEY_PINNED_INDEX + op, 0, -1, String.class);
-        if (pinned != null) {
-            ids.addAll(pinned);
-        }
-        for (String id : ids) {
-            AgentConversation conversation = getConversation(id);
-            if (conversation != null && folderId.equals(conversation.getFolderId())) {
-                conversation.setFolderId(null);
-                save(conversation);
-            }
-        }
+        folderRepository.markDeleted(op, folderId);
+        conversationRepository.clearFolder(op, folderId);
     }
 
     /** 把对话移动到项目（folderId 空＝移出项目/未分组） */
@@ -563,9 +504,8 @@ public class AgentConversationService {
         AgentConversation conversation = requireOwned(conversationId, operator, "只能操作自己的对话");
         String target = StringUtils.hasText(folderId) ? folderId.trim() : null;
         if (target != null) {
-            boolean exists = listFolders(operator).stream()
-                    .anyMatch(folder -> target.equals(folder.getFolderId()));
-            if (!exists) {
+            AgentConversationFolderEntity folder = folderRepository.findActive(conversation.getOperator(), target);
+            if (folder == null) {
                 throw new IllegalArgumentException("项目不存在或已删除");
             }
         }
@@ -585,24 +525,12 @@ public class AgentConversationService {
         return trimmed;
     }
 
-    private void saveFolders(String operator, List<AgentConversationFolder> folders) {
-        RedisService redis = redisProvider.getIfAvailable();
-        if (redis == null) {
-            return;
-        }
-        try {
-            redis.set(KEY_FOLDERS + normalizeOperator(operator), objectMapper.writeValueAsString(folders));
-        } catch (Exception e) {
-            log.warn("保存对话项目失败, operator={}, error={}", operator, e.getMessage());
-        }
-    }
-
     private static String normalizeOperator(String operator) {
         return StringUtils.hasText(operator) ? operator : DEFAULT_OPERATOR;
     }
 
     /**
-     * 追加一条消息并落库：软上限截断旧消息，TTL=保留天数，索引 zset 同步续期（滚动窗口）
+     * 追加一条消息并落库：软上限截断旧消息，update_at 随写入刷新（保留期滚动窗口）
      */
     private void append(AgentConversation conversation, AgentConversationMessage item) {
         conversation.getMessages().add(item);
@@ -616,39 +544,50 @@ public class AgentConversationService {
     }
 
     /**
-     * 整条对话写正文 key（TTL=保留天数）+ 访问人索引 zset（同步续期）；未接入 Redis 时静默跳过
+     * 整条对话落 MySQL（含消息 JSON、状态、置顶、项目归属与最后修改时间）；写失败只记日志不打断业务
      */
     private void save(AgentConversation conversation) {
-        RedisService redis = redisProvider.getIfAvailable();
-        if (redis == null) {
-            return;
-        }
         try {
-            String json = objectMapper.writeValueAsString(conversation);
-            int ttlSeconds = retentionDaysFor(conversation.getAgentCode()) * 24 * 3600;
-            boolean pinned = Boolean.TRUE.equals(conversation.getPinned());
-            String detailKey = KEY_DETAIL + conversation.getConversationId();
-            if (pinned) {
-                // 置顶对话不设过期时间（重写覆盖同时清掉既有 TTL），后台不会被保留期清掉
-                redis.set(detailKey, json);
-            } else {
-                redis.set(detailKey, ttlSeconds, json);
-            }
-            String op = normalizeOperator(conversation.getOperator());
-            long score = conversation.getUpdateTime() == null
-                    ? System.currentTimeMillis() : conversation.getUpdateTime();
-            String indexKey = KEY_INDEX + op;
-            redis.zSetAdd(indexKey, conversation.getConversationId(), score);
-            redis.expire(indexKey, ttlSeconds);
-            String pinnedKey = KEY_PINNED_INDEX + op;
-            if (pinned) {
-                redis.zSetAdd(pinnedKey, conversation.getConversationId(), score);
-            } else {
-                redis.zSetRemove(pinnedKey, conversation.getConversationId());
-            }
+            conversationRepository.saveConversation(toEntity(conversation));
         } catch (Exception e) {
             log.warn("保存历史对话失败, conversationId={}, error={}", conversation.getConversationId(), e.getMessage());
         }
+    }
+
+    /** 保留期判定：置顶永不因时间过期；其余按最后修改时间 update_at 与 agentCode 对应天数比较 */
+    private boolean expired(AgentConversationEntity entity, long now, Map<String, Integer> retentionCache) {
+        if ("1".equals(entity.getPinned())) {
+            return false;
+        }
+        long lastUpdate = entity.getUpdateAt() == null
+                ? (entity.getCreateAt() == null ? 0L : entity.getCreateAt().getTime())
+                : entity.getUpdateAt().getTime();
+        String agentCode = entity.getAgentCode() == null ? "" : entity.getAgentCode();
+        int days = retentionCache.computeIfAbsent(agentCode, code ->
+                retentionDaysFor(StringUtils.hasText(code) ? code : null));
+        return lastUpdate <= now - days * DAY_MILLIS;
+    }
+
+    /** 所有认领实现给出的最大保留天数（SQL 预筛窗口；单条精确判断仍走 {@link #retentionDaysFor}） */
+    private int maxRetentionDays() {
+        int max = DEFAULT_RETENTION_DAYS;
+        try {
+            List<AgentConversationRetentionProvider> providers = retentionProvider.orderedStream()
+                    .collect(java.util.stream.Collectors.toList());
+            for (AgentConversationRetentionProvider provider : providers) {
+                try {
+                    int days = provider.retentionDays();
+                    if (days > 0 && days > max) {
+                        max = days;
+                    }
+                } catch (Exception ignored) {
+                    // 与 retentionDaysFor 一致：单个实现读参失败按未给出处理
+                }
+            }
+        } catch (Exception ignored) {
+            // 无 provider 流可用时回落默认值
+        }
+        return max;
     }
 
     /**
@@ -692,18 +631,104 @@ public class AgentConversationService {
         return item;
     }
 
-    private AgentConversation listView(AgentConversation conversation) {
+    private AgentConversation listView(AgentConversationEntity entity) {
         AgentConversation view = new AgentConversation();
-        view.setConversationId(conversation.getConversationId());
-        view.setAgentCode(conversation.getAgentCode());
-        view.setOperator(conversation.getOperator());
-        view.setTitle(conversation.getTitle());
-        view.setPinned(Boolean.TRUE.equals(conversation.getPinned()));
-        view.setFolderId(conversation.getFolderId());
-        view.setCreateTime(conversation.getCreateTime());
-        view.setUpdateTime(conversation.getUpdateTime());
-        view.setMessageCount(conversation.getMessages().size());
+        view.setConversationId(entity.getConversationId());
+        view.setAgentCode(entity.getAgentCode());
+        view.setOperator(entity.getOperator());
+        view.setTitle(entity.getTitle());
+        view.setStatus(entity.getStatus());
+        view.setPinned("1".equals(entity.getPinned()));
+        view.setFolderId(entity.getFolderId());
+        view.setCreateTime(millis(entity.getCreateAt()));
+        view.setUpdateTime(millis(entity.getUpdateAt()));
+        view.setMessageCount(entity.getMessageCount() == null ? 0 : entity.getMessageCount());
         return view;
+    }
+
+    private AgentConversationEntity toEntity(AgentConversation conversation) {
+        AgentConversationEntity entity = new AgentConversationEntity();
+        entity.setConversationId(conversation.getConversationId());
+        entity.setAgentCode(conversation.getAgentCode());
+        entity.setOperator(normalizeOperator(conversation.getOperator()));
+        entity.setTitle(conversation.getTitle());
+        entity.setStatus(StringUtils.hasText(conversation.getStatus())
+                ? conversation.getStatus() : AgentConversation.STATUS_ACTIVE);
+        entity.setPinned(Boolean.TRUE.equals(conversation.getPinned()) ? "1" : "0");
+        entity.setFolderId(conversation.getFolderId());
+        List<AgentConversationMessage> messages = conversation.getMessages() == null
+                ? Collections.emptyList() : conversation.getMessages();
+        entity.setMessageCount(messages.size());
+        try {
+            entity.setMessages(objectMapper.writeValueAsString(messages));
+        } catch (Exception e) {
+            log.warn("序列化对话消息失败, conversationId={}, error={}",
+                    conversation.getConversationId(), e.getMessage());
+            entity.setMessages("[]");
+        }
+        entity.setCreateAt(toDate(conversation.getCreateTime()));
+        entity.setValid("1");
+        return entity;
+    }
+
+    private AgentConversation toModel(AgentConversationEntity entity) {
+        AgentConversation conversation = new AgentConversation();
+        conversation.setConversationId(entity.getConversationId());
+        conversation.setAgentCode(entity.getAgentCode());
+        conversation.setOperator(entity.getOperator());
+        conversation.setTitle(entity.getTitle());
+        conversation.setStatus(entity.getStatus());
+        conversation.setPinned("1".equals(entity.getPinned()));
+        conversation.setFolderId(entity.getFolderId());
+        conversation.setCreateTime(millis(entity.getCreateAt()));
+        conversation.setUpdateTime(millis(entity.getUpdateAt()));
+        conversation.setMessages(parseMessages(entity.getMessages(), entity.getConversationId()));
+        conversation.setMessageCount(entity.getMessageCount() != null
+                ? entity.getMessageCount() : conversation.getMessages().size());
+        return conversation;
+    }
+
+    private static Long millis(Date date) {
+        return date == null ? null : date.getTime();
+    }
+
+    private static Date toDate(Long millis) {
+        return millis == null ? null : new Date(millis);
+    }
+
+    private List<AgentConversationMessage> parseMessages(String json, String conversationId) {
+        if (!StringUtils.hasText(json)) {
+            return new ArrayList<>();
+        }
+        try {
+            List<AgentConversationMessage> list = objectMapper.readValue(json,
+                    new TypeReference<List<AgentConversationMessage>>() { });
+            return list == null ? new ArrayList<>() : new ArrayList<>(list);
+        } catch (Exception e) {
+            log.warn("反序列化对话消息失败, conversationId={}, error={}", conversationId, e.getMessage());
+            return new ArrayList<>();
+        }
+    }
+
+    private AgentConversationFolder toFolderModel(AgentConversationFolderEntity entity) {
+        AgentConversationFolder folder = new AgentConversationFolder();
+        folder.setFolderId(entity.getFolderId());
+        folder.setName(entity.getName());
+        folder.setStatus(entity.getStatus());
+        folder.setCreateTime(millis(entity.getCreateAt()));
+        return folder;
+    }
+
+    private AgentConversationFolderEntity toFolderEntity(String operator, AgentConversationFolder folder) {
+        AgentConversationFolderEntity entity = new AgentConversationFolderEntity();
+        entity.setFolderId(folder.getFolderId());
+        entity.setOperator(normalizeOperator(operator));
+        entity.setName(folder.getName());
+        entity.setStatus(StringUtils.hasText(folder.getStatus())
+                ? folder.getStatus() : AgentConversationFolder.STATUS_ACTIVE);
+        entity.setCreateAt(toDate(folder.getCreateTime()));
+        entity.setValid("1");
+        return entity;
     }
 
     private String truncate(String text) {

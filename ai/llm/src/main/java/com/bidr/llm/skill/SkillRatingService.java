@@ -1,9 +1,10 @@
 package com.bidr.llm.skill;
 
-import com.bidr.platform.redis.service.RedisService;
+import com.bidr.llm.skill.dao.entity.SkillRatingEntity;
+import com.bidr.llm.skill.dao.repository.SkillRatingRepository;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -11,16 +12,13 @@ import java.util.*;
 
 /**
  * Title: SkillRatingService
- * Description: skill 回答评价 Redis 存储（skill 管理平台底座的评价统计能力）——按 skillCode 隔离：
- * 快照 key llm:skill:rating:{skill}:{ratingId}，全局索引 llm:skill:rating:{skill}:index
- * （zset，member=ratingId，score=评价时间，跨访问人聚合）。与按访问人隔离的对话索引不同，
- * 评价索引跨人共享给运营统计筛选；ratingId 业务方自定（建议 conversationId:messageId），
- * 同一回答重复评价原地覆盖，取消评价由业务方调 remove 移除。
+ * Description: skill 回答评价 MySQL 存储（skill 管理平台底座的评价统计能力）——按 skillCode 隔离，
+ * 一条评价一行 {@code sys_skill_rating}（uk=skill_code+rating_id；同回答重复评价原地覆盖）。
+ * 取消评价为软删 {@code status=deleted}（保留数据供运营/回归分析）；过期按 {@code expire_time}
+ * 时间筛选（写入时按业务方传入的保留天数计算），不再依赖 Redis TTL 物理删除。
  * <p>
- * 保留天数由业务方按自己的保留策略传入（评价记录的生存期语义业务方最清楚，如 chatbi 与对话共用参数）；
- * 业务维度走 {@link SkillRatingRecord#getExt()}，筛选走 {@link SkillRatingFilter#getExtEquals()} 精确匹配。
- * 应用未接入 Redis 时全部操作降级为空操作（评价是运营辅助链路，不打断业务交互）。
- * 读-改-写窗口同对话存储，Redis 异常只记日志。
+ * 业务维度走 {@link SkillRatingRecord#getExt()}（JSON 落库），筛选走 {@link SkillRatingFilter#getExtEquals()} 精确匹配。
+ * 写读异常只记日志，不打断业务交互。
  * </p>
  *
  * @author Sharp
@@ -30,42 +28,31 @@ import java.util.*;
 @Service
 public class SkillRatingService {
 
-    /**
-     * 快照与索引 key 共用前缀：llm:skill:rating:{skill}:{ratingId} / llm:skill:rating:{skill}:index
-     */
-    private static final String KEY_PREFIX = "llm:skill:rating:";
-
-    /**
-     * 快照内提问/回答摘要截断长度（字）——save 前截断，业务方只管传原文
-     */
+    /** 快照内提问/回答摘要截断长度（字）——save 前截断，业务方只管传原文 */
     private static final int SNAPSHOT_MAX_CHARS = 200;
 
-    /**
-     * 统计返回明细上限（保留天数内的评价量级有限，上限仅防御异常膨胀）
-     */
+    /** 统计返回明细上限（保留天数内的评价量级有限，上限仅防御异常膨胀） */
     private static final int MAX_RECORDS = 1000;
 
-    private final ObjectProvider<RedisService> redisProvider;
+    private static final long DAY_MILLIS = 24L * 3600 * 1000;
+
+    private final SkillRatingRepository ratingRepository;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
-    public SkillRatingService(ObjectProvider<RedisService> redisProvider) {
-        this.redisProvider = redisProvider;
+    public SkillRatingService(SkillRatingRepository ratingRepository) {
+        this.ratingRepository = ratingRepository;
     }
 
     /**
-     * 保存评价快照并挂入 skill 全局索引（同 ratingId 覆盖写）；摘要截断在此统一处理
+     * 保存评价快照（同 skill+ratingId 覆盖写，取消过的同 id 重新评价会复活为 active）；摘要截断在此统一处理
      */
     public void save(String skillCode, SkillRatingRecord record, int retentionDays) {
-        if (!StringUtils.hasText(skillCode) || !StringUtils.hasText(record.getRatingId())) {
+        if (!StringUtils.hasText(skillCode) || record == null || !StringUtils.hasText(record.getRatingId())) {
             return;
         }
         if (!"like".equals(record.getRating()) && !"dislike".equals(record.getRating())) {
             throw new IllegalArgumentException("评价取值非法：" + record.getRating());
-        }
-        RedisService redis = redisProvider.getIfAvailable();
-        if (redis == null) {
-            return;
         }
         if (record.getRatingTime() == null) {
             record.setRatingTime(System.currentTimeMillis());
@@ -73,75 +60,82 @@ public class SkillRatingService {
         record.setQuestion(truncate(record.getQuestion()));
         record.setAnswer(truncate(record.getAnswer()));
         try {
-            int ttlSeconds = retentionDays * 24 * 3600;
-            redis.set(detailKey(skillCode, record.getRatingId()), ttlSeconds, objectMapper.writeValueAsString(record));
-            redis.zSetAdd(indexKey(skillCode), record.getRatingId(), record.getRatingTime());
-            redis.expire(indexKey(skillCode), ttlSeconds);
+            SkillRatingEntity entity = toEntity(skillCode.trim(), record);
+            long expire = retentionDays > 0
+                    ? record.getRatingTime() + retentionDays * DAY_MILLIS : 0L;
+            entity.setExpireTime(expire);
+            entity.setStatus(SkillRatingRepository.STATUS_ACTIVE);
+            ratingRepository.saveRating(entity);
         } catch (Exception e) {
-            log.warn("保存 skill 评价失败, skill={}, ratingId={}, error={}", skillCode, record.getRatingId(), e.getMessage());
+            log.warn("保存 skill 评价失败, skill={}, ratingId={}, error={}",
+                    skillCode, record.getRatingId(), e.getMessage());
         }
     }
 
     /**
-     * 单条评价读取（{@link #save} 的对称读口，前端恢复"已点赞/已点踩"点亮态用）：
-     * ratingId 口径同写口（会话评价=sessionId，通用评价=conversationId:messageId）。
-     * 未评价、快照已过保留期、应用未接入 Redis 三种情形一律返回 null，调用方按"未评价"渲染
+     * 单条评价读取（前端恢复"已点赞/已点踩"点亮态用）：
+     * 未评价、已取消、快照已过保留期一律返回 null，调用方按"未评价"渲染
      */
     public SkillRatingRecord get(String skillCode, String ratingId) {
-        RedisService redis = redisProvider.getIfAvailable();
-        if (redis == null || !StringUtils.hasText(skillCode) || !StringUtils.hasText(ratingId)) {
+        if (!StringUtils.hasText(skillCode) || !StringUtils.hasText(ratingId)) {
             return null;
         }
-        return readRecord(redis, skillCode.trim(), ratingId.trim());
+        try {
+            SkillRatingEntity entity = ratingRepository.findActive(
+                    skillCode.trim(), ratingId.trim(), System.currentTimeMillis());
+            return entity == null ? null : toRecord(entity);
+        } catch (Exception e) {
+            log.warn("读取 skill 评价失败, skill={}, ratingId={}, error={}",
+                    skillCode, ratingId, e.getMessage());
+            return null;
+        }
     }
 
     /**
-     * 移除评价（取消评价）：删快照 + 出索引；未接入 Redis 时空操作
+     * 取消评价：软删保留行（status=deleted），不再出现在读口/统计
      */
     public void remove(String skillCode, String ratingId) {
-        RedisService redis = redisProvider.getIfAvailable();
-        if (redis == null || !StringUtils.hasText(ratingId)) {
+        if (!StringUtils.hasText(skillCode) || !StringUtils.hasText(ratingId)) {
             return;
         }
         try {
-            redis.delete(detailKey(skillCode, ratingId));
-            redis.zSetRemove(indexKey(skillCode), ratingId);
+            ratingRepository.markDeleted(skillCode.trim(), ratingId.trim());
         } catch (Exception e) {
-            log.warn("移除 skill 评价失败, skill={}, ratingId={}, error={}", skillCode, ratingId, e.getMessage());
+            log.warn("移除 skill 评价失败, skill={}, ratingId={}, error={}",
+                    skillCode, ratingId, e.getMessage());
         }
     }
 
     /**
-     * 运营统计：该 skill 全量评价按筛选条件内存过滤（通用维度 + extEquals），汇总随筛选联动；
-     * 索引里快照已过期的成员（TTL 先到）顺手清掉
+     * 运营统计：该 skill 生效且未过期的评价按筛选条件过滤（通用维度 + extEquals），汇总随筛选联动
      */
     public SkillRatingStatRes list(String skillCode, SkillRatingFilter filter) {
         SkillRatingStatRes result = new SkillRatingStatRes();
-        RedisService redis = redisProvider.getIfAvailable();
-        if (redis == null) {
+        if (!StringUtils.hasText(skillCode)) {
             return result;
         }
-        Set<String> ratingIds = redis.zSetRange(indexKey(skillCode), 0, -1, String.class);
-        if (ratingIds == null || ratingIds.isEmpty()) {
+        List<SkillRatingEntity> rows;
+        try {
+            rows = ratingRepository.listActive(skillCode.trim(), System.currentTimeMillis());
+        } catch (Exception e) {
+            log.warn("查询 skill 评价列表失败, skill={}, error={}", skillCode, e.getMessage());
             return result;
         }
-        // zSetRange 返回无序 Set，读出快照后按评价时间倒序（新→旧）再截断
+        if (rows == null || rows.isEmpty()) {
+            return result;
+        }
         List<SkillRatingRecord> collected = new ArrayList<>();
-        Set<String> stale = new HashSet<>();
-        for (String ratingId : ratingIds) {
-            SkillRatingRecord record = readRecord(redis, skillCode, ratingId);
-            if (record == null) {
-                stale.add(ratingId);
+        for (SkillRatingEntity row : rows) {
+            if (row == null) {
                 continue;
             }
+            SkillRatingRecord record = toRecord(row);
             if (matches(record, filter)) {
                 collected.add(record);
             }
         }
-        if (!stale.isEmpty()) {
-            redis.zSetRemoveBySet(indexKey(skillCode), stale);
-        }
-        collected.sort(Comparator.comparingLong(SkillRatingRecord::getRatingTime).reversed());
+        collected.sort(Comparator.comparingLong(
+                (SkillRatingRecord r) -> r.getRatingTime() == null ? 0L : r.getRatingTime()).reversed());
         for (SkillRatingRecord record : collected) {
             if (result.getRecords().size() >= MAX_RECORDS) {
                 break;
@@ -196,22 +190,53 @@ public class SkillRatingService {
         return true;
     }
 
-    private SkillRatingRecord readRecord(RedisService redis, String skillCode, String ratingId) {
+    private SkillRatingEntity toEntity(String skillCode, SkillRatingRecord record) {
+        SkillRatingEntity entity = new SkillRatingEntity();
+        entity.setRatingId(record.getRatingId());
+        entity.setSkillCode(skillCode);
+        entity.setConversationId(record.getConversationId());
+        entity.setMessageId(record.getMessageId());
+        entity.setOperator(record.getOperator());
+        entity.setQuestion(record.getQuestion());
+        entity.setAnswer(record.getAnswer());
+        entity.setRating(record.getRating());
+        entity.setMessageTime(record.getMessageTime());
+        entity.setRatingTime(record.getRatingTime());
         try {
-            String json = redis.get(detailKey(skillCode, ratingId), String.class);
-            return json == null ? null : objectMapper.readValue(json, SkillRatingRecord.class);
+            entity.setExt(objectMapper.writeValueAsString(
+                    record.getExt() == null ? Collections.emptyMap() : record.getExt()));
         } catch (Exception e) {
-            log.warn("读取 skill 评价失败, skill={}, ratingId={}, error={}", skillCode, ratingId, e.getMessage());
-            return null;
+            log.warn("序列化 skill 评价扩展失败, skill={}, ratingId={}, error={}",
+                    skillCode, record.getRatingId(), e.getMessage());
+            entity.setExt("{}");
         }
+        return entity;
     }
 
-    private String detailKey(String skillCode, String ratingId) {
-        return KEY_PREFIX + skillCode + ":" + ratingId;
-    }
-
-    private String indexKey(String skillCode) {
-        return KEY_PREFIX + skillCode + ":index";
+    private SkillRatingRecord toRecord(SkillRatingEntity entity) {
+        SkillRatingRecord record = new SkillRatingRecord();
+        record.setRatingId(entity.getRatingId());
+        record.setConversationId(entity.getConversationId());
+        record.setMessageId(entity.getMessageId());
+        record.setOperator(entity.getOperator());
+        record.setQuestion(entity.getQuestion());
+        record.setAnswer(entity.getAnswer());
+        record.setRating(entity.getRating());
+        record.setMessageTime(entity.getMessageTime());
+        record.setRatingTime(entity.getRatingTime());
+        if (StringUtils.hasText(entity.getExt())) {
+            try {
+                Map<String, String> ext = objectMapper.readValue(entity.getExt(),
+                        new TypeReference<Map<String, String>>() { });
+                if (ext != null) {
+                    record.getExt().putAll(ext);
+                }
+            } catch (Exception e) {
+                log.warn("反序列化 skill 评价扩展失败, skill={}, ratingId={}, error={}",
+                        entity.getSkillCode(), entity.getRatingId(), e.getMessage());
+            }
+        }
+        return record;
     }
 
     private String truncate(String text) {

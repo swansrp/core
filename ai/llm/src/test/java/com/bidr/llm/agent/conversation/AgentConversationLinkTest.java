@@ -1,5 +1,7 @@
 package com.bidr.llm.agent.conversation;
 
+import com.bidr.llm.agent.conversation.dao.repository.AgentConversationFolderRepository;
+import com.bidr.llm.agent.conversation.dao.repository.AgentConversationRepository;
 import org.junit.Assert;
 import org.junit.Test;
 import org.mockito.Mockito;
@@ -15,7 +17,7 @@ import java.util.List;
  * 框架把 sessionId→conversationId 广播给永久台账（装配单），本身不存任何东西。
  * 钉三件事：① 缺任一边的定位不广播（否则台账写出半截行）；② 多个台账都要收到；
  * ③ 台账抛错绝不外溢进对话写入——对话是辅助链路，写不定位最多页面少一个入口。
- * 全程 mock，不连 Redis。
+ * 全程 mock，不连库。
  *
  * @author Sharp
  * @since 2026-10-12
@@ -46,9 +48,11 @@ public class AgentConversationLinkTest {
     private static AgentConversationService service(AgentConversationLinkSink... sinks) {
         ObjectProvider<AgentConversationLinkSink> provider = Mockito.mock(ObjectProvider.class);
         Mockito.when(provider.iterator()).thenReturn(Arrays.asList(sinks).iterator());
-        // 定位广播这条腿不碰 Redis、也不读保留期参数，另两个 provider 给空壳即可
-        return new AgentConversationService(Mockito.mock(ObjectProvider.class),
-                Mockito.mock(ObjectProvider.class), provider);
+        return new AgentConversationService(
+                Mockito.mock(AgentConversationRepository.class),
+                Mockito.mock(AgentConversationFolderRepository.class),
+                Mockito.mock(ObjectProvider.class),
+                provider);
     }
 
     @Test

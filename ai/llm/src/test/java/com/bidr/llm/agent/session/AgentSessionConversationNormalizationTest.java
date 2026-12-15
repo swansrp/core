@@ -5,6 +5,8 @@ import com.bidr.llm.agent.session.AgentSessionThreadContextTest.ThreadedStubAgen
 import com.bidr.llm.agent.conversation.AgentConversation;
 import com.bidr.llm.agent.conversation.AgentConversationMessage;
 import com.bidr.llm.agent.conversation.AgentConversationService;
+import com.bidr.llm.agent.conversation.dao.repository.AgentConversationFolderRepository;
+import com.bidr.llm.agent.conversation.dao.repository.AgentConversationRepository;
 import org.junit.Test;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.ObjectProvider;
@@ -31,7 +33,7 @@ import static org.junit.Assert.assertNotNull;
  *     <li><b>回退新建</b>：对话被删/过期后收口 ⇒ 自动新建并回写 state（下次继续归一到新对话）；</li>
  *     <li><b>会话隔离</b>：不同 session ⇒ 不同 conversation。</li>
  * </ul>
- * 说明：AgentConversationService 的 Redis 存储介质以 map 后端替身替换（getConversation/appendUser
+ * 说明：AgentConversationService 的 MySQL 存储介质以 map 后端替身替换（getConversation/appendUser
  * 覆写），create-or-reuse 语义与真实现同构；被测单元是 {@code appendSessionConversation} 的
  * 归一记账（传 state.conversationId 复用、新 id 回写落快照）
  *
@@ -49,8 +51,9 @@ public class AgentSessionConversationNormalizationTest {
         final List<String> receivedIds = new CopyOnWriteArrayList<>();
 
         MapConversationService() {
-            super(Mockito.mock(ObjectProvider.class), Mockito.mock(ObjectProvider.class),
-                    Mockito.mock(ObjectProvider.class));
+            super(Mockito.mock(AgentConversationRepository.class),
+                    Mockito.mock(AgentConversationFolderRepository.class),
+                    Mockito.mock(ObjectProvider.class), Mockito.mock(ObjectProvider.class));
         }
 
         @Override
@@ -108,6 +111,25 @@ public class AgentSessionConversationNormalizationTest {
         ObjectProvider<AgentConversationService> provider = Mockito.mock(ObjectProvider.class);
         Mockito.when(provider.getIfAvailable()).thenReturn(conv);
         return provider;
+    }
+
+
+    /** 终态尾段（onFinish/对话落库/runThreads 摘除）异步收口：稍等就绪再续跑，避免瞬时「收口中」竞态 */
+    private static void resumeWhenReady(AgentSessionService service, String sessionId)
+            throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5000;
+        while (true) {
+            try {
+                service.resume(sessionId, null);
+                return;
+            } catch (RuntimeException e) {
+                String msg = String.valueOf(e.getMessage());
+                if (!msg.contains("收口中") || System.currentTimeMillis() >= deadline) {
+                    throw e;
+                }
+                Thread.sleep(20);
+            }
+        }
     }
 
     private static void waitStatus(InMemoryAgentSessionStore store, String sessionId,
@@ -192,7 +214,7 @@ public class AgentSessionConversationNormalizationTest {
         assertEquals(1, countByRole(conversation, "assistant"));
 
         // 终态续跑再收口：appendUser 收到既有 id（复用），同一条对话两条问答对
-        service.resume(state.getSessionId(), null);
+        resumeWhenReady(service, state.getSessionId());
         waitStatus(store, state.getSessionId(), AgentSessionState.FINISHED);
         waitFor("第二次收口对话落库", () -> conv.receivedIds.size() >= 2);
         assertEquals("第二次收口必须复用既有对话 id", 2, conv.receivedIds.size());
@@ -219,7 +241,7 @@ public class AgentSessionConversationNormalizationTest {
         // 对话过期/被删（TTL 先到同形态）：从存储里消失
         conv.conversations.remove(id1);
 
-        service.resume(state.getSessionId(), null);
+        resumeWhenReady(service, state.getSessionId());
         waitStatus(store, state.getSessionId(), AgentSessionState.FINISHED);
 
         assertEquals("appendUser 仍先尝试既有 id", id1, conv.receivedIds.get(1));

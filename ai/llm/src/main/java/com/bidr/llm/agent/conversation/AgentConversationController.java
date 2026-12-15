@@ -44,7 +44,7 @@ public class AgentConversationController {
     /** 注册中心（评价双写时按 agentCode 解析归属 skill） */
     private final AgentRegistryService agentRegistryService;
 
-    /** skill 评价底座（运营统计；Redis 不可用时静默降级） */
+    /** skill 评价底座（运营统计；存储不可用时静默降级） */
     private final SkillRatingService skillRatingService;
 
     private final ObjectProvider<OperatorResolver> operatorResolver;

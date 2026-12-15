@@ -1,22 +1,27 @@
 package com.bidr.llm.skill;
 
-import com.bidr.platform.redis.service.RedisService;
+import com.bidr.llm.skill.dao.entity.SkillRatingEntity;
+import com.bidr.llm.skill.dao.repository.SkillRatingRepository;
 import org.junit.Assert;
 import org.junit.Test;
-import org.springframework.beans.factory.ObjectProvider;
 
-import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Title: SkillRatingServiceTest
- * Description: 评价单条读口（get）的行为锁：写读对称、点亮态回显的数据源口径。
- * 关键约束是"读不到 ≠ 出错"——未评价、快照已过保留期、应用未接入 Redis、参数空白四种情形
- * 都必须回 null 让前端按"未评价"渲染，不能把运营辅助链路打成页面报错。
- *
- * @author sharp
- * @since 2026/9/25
+ * Description: 评价单条读口（get）与列表口径：MySQL 迁移后行为锁——写读对称、点亮态回显，
+ * 取消评价软删（行保留、读口不可见），过期按 expire_time 时间筛选（不清库），不同 skill 隔离。
  */
 public class SkillRatingServiceTest {
 
@@ -26,48 +31,52 @@ public class SkillRatingServiceTest {
 
     private static final String RATING_ID = "sess-001";
 
-    private static RedisService fakeRedis(Map<String, String> backing) {
-        return (RedisService) Proxy.newProxyInstance(
-                RedisService.class.getClassLoader(), new Class<?>[]{RedisService.class},
-                (proxy, method, args) -> {
-                    switch (method.getName()) {
-                        case "get":
-                            return args == null || args.length == 0 ? null : backing.get((String) args[0]);
-                        case "set":
-                            if (args != null && args.length == 3) {
-                                backing.put((String) args[0], String.valueOf(args[2]));
-                            }
-                            return null;
-                        case "delete":
-                            if (args != null && args.length >= 1) {
-                                backing.remove(String.valueOf(args[0]));
-                            }
-                            return Boolean.TRUE;
-                        default:
-                            Class<?> rt = method.getReturnType();
-                            if (rt == boolean.class || rt == Boolean.class) {
-                                return Boolean.FALSE;
-                            }
-                            if (rt == long.class || rt == Long.class) {
-                                return 0L;
-                            }
-                            if (rt == int.class || rt == Integer.class) {
-                                return 0;
-                            }
-                            if (rt == double.class || rt == Double.class) {
-                                return 0d;
-                            }
-                            return null;
-                    }
-                });
+    private static String key(String skill, String ratingId) {
+        return skill + "|" + ratingId;
     }
 
-    @SuppressWarnings("unchecked")
-    private static SkillRatingService service(Map<String, String> backing) {
-        RedisService redis = backing == null ? null : fakeRedis(backing);
-        return new SkillRatingService((ObjectProvider<RedisService>) Proxy.newProxyInstance(
-                ObjectProvider.class.getClassLoader(), new Class<?>[]{ObjectProvider.class},
-                (proxy, method, args) -> "getIfAvailable".equals(method.getName()) ? redis : null));
+    private static SkillRatingService service(Map<String, SkillRatingEntity> backing) {
+        SkillRatingRepository repo = mock(SkillRatingRepository.class);
+        when(repo.saveRating(any())).thenAnswer(inv -> {
+            SkillRatingEntity entity = inv.getArgument(0);
+            backing.put(key(entity.getSkillCode(), entity.getRatingId()), entity);
+            return true;
+        });
+        when(repo.findActive(anyString(), anyString(), anyLong())).thenAnswer(inv -> {
+            String skill = inv.getArgument(0);
+            String ratingId = inv.getArgument(1);
+            long now = inv.getArgument(2);
+            SkillRatingEntity e = backing.get(key(skill, ratingId));
+            if (e == null || !SkillRatingRepository.STATUS_ACTIVE.equals(e.getStatus())) {
+                return null;
+            }
+            return e.getExpireTime() != null && e.getExpireTime() > now ? e : null;
+        });
+        when(repo.markDeleted(anyString(), anyString())).thenAnswer(inv -> {
+            SkillRatingEntity e = backing.get(key(inv.getArgument(0), inv.getArgument(1)));
+            if (e != null) {
+                e.setStatus(SkillRatingRepository.STATUS_DELETED);
+                return true;
+            }
+            return false;
+        });
+        when(repo.listActive(anyString(), anyLong())).thenAnswer(inv -> {
+            String skill = inv.getArgument(0);
+            long now = inv.getArgument(1);
+            List<SkillRatingEntity> out = new ArrayList<>();
+            for (SkillRatingEntity e : backing.values()) {
+                if (skill.equals(e.getSkillCode())
+                        && SkillRatingRepository.STATUS_ACTIVE.equals(e.getStatus())
+                        && e.getExpireTime() != null && e.getExpireTime() > now) {
+                    out.add(e);
+                }
+            }
+            return out.stream()
+                    .sorted(Comparator.comparingLong((SkillRatingEntity e) ->
+                            e.getRatingTime() == null ? 0L : e.getRatingTime()).reversed())
+                    .collect(Collectors.toList());
+        });
+        return new SkillRatingService(repo);
     }
 
     private static SkillRatingRecord record(String rating) {
@@ -86,7 +95,7 @@ public class SkillRatingServiceTest {
 
     @Test
     public void 写入后按同口径读回评价与业务维度() {
-        Map<String, String> backing = new ConcurrentHashMap<>();
+        Map<String, SkillRatingEntity> backing = new ConcurrentHashMap<>();
         SkillRatingService service = service(backing);
         service.save(SKILL, record("dislike"), 30);
 
@@ -96,6 +105,10 @@ public class SkillRatingServiceTest {
         Assert.assertEquals("000001", read.getOperator());
         Assert.assertEquals("39", read.getExt().get("subject"));
         Assert.assertNotNull(read.getRatingTime());
+        SkillRatingEntity row = backing.get(key(SKILL, RATING_ID));
+        Assert.assertEquals(SkillRatingRepository.STATUS_ACTIVE, row.getStatus());
+        Assert.assertTrue("过期时间按保留天数计算",
+                row.getExpireTime() - row.getRatingTime() == 30L * 24 * 3600 * 1000);
     }
 
     @Test
@@ -105,18 +118,23 @@ public class SkillRatingServiceTest {
     }
 
     @Test
-    public void 快照已过期返回空() {
-        Map<String, String> backing = new ConcurrentHashMap<>();
+    public void 快照已过期返回空且行仍保留() {
+        Map<String, SkillRatingEntity> backing = new ConcurrentHashMap<>();
         SkillRatingService service = service(backing);
         service.save(SKILL, record("like"), 30);
-        // 模拟保留期到点：Redis 按 TTL 清了快照键（索引成员残留由 list 侧自清理）
-        backing.remove("llm:skill:rating:" + SKILL + ":" + RATING_ID);
-        Assert.assertNull(service.get(SKILL, RATING_ID));
+        SkillRatingEntity row = backing.get(key(SKILL, RATING_ID));
+        row.setExpireTime(System.currentTimeMillis() - 1);
+        Assert.assertNull("过期后读口按未评价返回", service.get(SKILL, RATING_ID));
+        Assert.assertTrue("过期行保留在库里供分析", backing.containsKey(key(SKILL, RATING_ID)));
+        Assert.assertTrue("过期后不进入运营统计", service.list(SKILL, null).getRecords().isEmpty());
     }
 
     @Test
-    public void 未接入redis时读口降级为空() {
-        Assert.assertNull(service(null).get(SKILL, RATING_ID));
+    public void 仓库异常时读口降级为空() {
+        SkillRatingRepository repo = mock(SkillRatingRepository.class);
+        when(repo.findActive(anyString(), anyString(), anyLong())).thenThrow(new RuntimeException("db down"));
+        SkillRatingService service = new SkillRatingService(repo);
+        Assert.assertNull(service.get(SKILL, RATING_ID));
     }
 
     @Test
@@ -130,7 +148,7 @@ public class SkillRatingServiceTest {
 
     @Test
     public void 同ratingId在不同skill下互不串() {
-        Map<String, String> backing = new ConcurrentHashMap<>();
+        Map<String, SkillRatingEntity> backing = new ConcurrentHashMap<>();
         SkillRatingService service = service(backing);
         service.save(SKILL, record("dislike"), 30);
         service.save(OTHER_SKILL, record("like"), 30);
@@ -140,8 +158,8 @@ public class SkillRatingServiceTest {
     }
 
     @Test
-    public void 重复评价原地覆盖读回最新态() {
-        Map<String, String> backing = new ConcurrentHashMap<>();
+    public void 重复评价原地覆盖读回最新态且取消为软删() {
+        Map<String, SkillRatingEntity> backing = new ConcurrentHashMap<>();
         SkillRatingService service = service(backing);
         service.save(SKILL, record("like"), 30);
         service.save(SKILL, record("dislike"), 30);
@@ -149,5 +167,32 @@ public class SkillRatingServiceTest {
 
         service.remove(SKILL, RATING_ID);
         Assert.assertNull("取消评价后不得残留点亮态", service.get(SKILL, RATING_ID));
+        Assert.assertEquals("取消评价为软删，行保留", SkillRatingRepository.STATUS_DELETED,
+                backing.get(key(SKILL, RATING_ID)).getStatus());
+
+        // 重新评价复活为 active
+        service.save(SKILL, record("like"), 30);
+        Assert.assertEquals("like", service.get(SKILL, RATING_ID).getRating());
+        Assert.assertEquals(SkillRatingRepository.STATUS_ACTIVE,
+                backing.get(key(SKILL, RATING_ID)).getStatus());
+    }
+
+    @Test
+    public void 列表按筛选与extEquals过滤() {
+        Map<String, SkillRatingEntity> backing = new ConcurrentHashMap<>();
+        SkillRatingService service = service(backing);
+        service.save(SKILL, record("like"), 30);
+        SkillRatingRecord other = record("dislike");
+        other.setRatingId("sess-002");
+        other.getExt().put("subject", "40");
+        service.save(SKILL, other, 30);
+
+        SkillRatingFilter filter = new SkillRatingFilter();
+        filter.getExtEquals().put("subject", "39");
+        SkillRatingStatRes stat = service.list(SKILL, filter);
+        Assert.assertEquals(1, stat.getTotal());
+        Assert.assertEquals(1, stat.getLikeCount());
+        Assert.assertEquals(0, stat.getDislikeCount());
+        Assert.assertEquals(RATING_ID, stat.getRecords().get(0).getRatingId());
     }
 }

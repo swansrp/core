@@ -91,7 +91,7 @@ public class AgentSessionController {
 
     private final ObjectProvider<OperatorResolver> operatorResolver;
 
-    /** skill 评价底座（会话整体评价入库；Redis 不可用时静默降级） */
+    /** skill 评价底座（会话整体评价入库；存储不可用时静默降级） */
     private final SkillRatingService skillRatingService;
 
     /** SSE 推送通道（hub 缺席=装配未启用，stream 端点报"未启用"错误信封，前端回落轮询） */
@@ -653,8 +653,10 @@ public class AgentSessionController {
         }
         SkillRatingRecord record = new SkillRatingRecord();
         record.setRatingId(ratingId);
-        record.setConversationId(sessionId);
-        record.setMessageId(sessionId);
+        // 关联到 MySQL 对话记录（会话已落对话时用真实 conversationId，老会话/未落对话回落 sessionId）
+        record.setConversationId(StringUtils.hasText(state.getConversationId())
+                ? state.getConversationId() : sessionId);
+        record.setMessageId(ratingId);
         record.setOperator(operator());
         record.setQuestion(state.getDisplayName());
         record.setAnswer(state.getSummary());
