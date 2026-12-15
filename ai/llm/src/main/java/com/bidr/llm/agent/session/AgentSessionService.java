@@ -287,6 +287,9 @@ public class AgentSessionService {
      */
     private void launch(AutonomousAgentDefinition definition, AgentSessionState state,
                         Map<String, Object> payload, String continuationNote, String turnQuestion) {
+        // 起跑即落用户提问（不等收口）：历史列表在会话进行中即可看到这条对话；
+        // 终态只补写助手回复（appendSessionConversation）。
+        persistConversationQuestion(definition, state, payload, turnQuestion);
         Thread thread = new Thread(() -> runSession(definition, state, payload, continuationNote, turnQuestion),
                 "agent-session-" + state.getSessionId());
         runThreads.put(state.getSessionId(), thread);
@@ -881,8 +884,9 @@ public class AgentSessionService {
      * 下次收口继续归一到新对话；首写（id 为空）⇒ 照旧新建并回写。insight 族业务自管 conversationId
      * 的调用不经本方法，不受影响。对话是辅助链路，异常只记日志不影响会话状态
      */
-    private void appendSessionConversation(AutonomousAgentDefinition definition, AgentSessionState state,
-                                           Map<String, Object> payload, String turnQuestion) {
+    /** 起跑期落用户提问（appendUser）并回写归一后的 conversationId；异常只记日志不阻断会话 */
+    private void persistConversationQuestion(AutonomousAgentDefinition definition, AgentSessionState state,
+                                             Map<String, Object> payload, String turnQuestion) {
         AgentConversationService conversationService = conversationProvider.getIfAvailable();
         if (conversationService == null) {
             return;
@@ -906,13 +910,23 @@ public class AgentSessionService {
             String previousId = state.getConversationId();
             String conversationId = conversationService.appendUser(
                     definition.conversationAgentCode(payload), previousId, state.getOperator(), question.trim(), null);
-            // 会话↔对话定位广播（M14 棒2 增量）：装配单这类永久面据此记住"这场会话有条对话"
             conversationService.linkSession(state.getSessionId(), conversationId);
-            // 归一记账：首写或回退新建（新 id ≠ 既有 id）都回写 state 并落快照，续写链不断档
             if (conversationId != null && !conversationId.equals(previousId)) {
                 state.setConversationId(conversationId);
                 store.saveState(state);
             }
+        } catch (Exception e) {
+            log.warn("agent 会话对话落盘失败, agent={}, error={}", definition.agentKey(), e.getMessage());
+        }
+    }
+
+    private void appendSessionConversation(AutonomousAgentDefinition definition, AgentSessionState state,
+                                           Map<String, Object> payload, String turnQuestion) {
+        AgentConversationService conversationService = conversationProvider.getIfAvailable();
+        if (conversationService == null) {
+            return;
+        }
+        try {
             String content;
             String status;
             if (AgentSessionState.FINISHED.equals(state.getStatus())) {
@@ -927,7 +941,17 @@ public class AgentSessionService {
             }
             Map<String, Object> ext = new HashMap<>();
             ext.put("sessionId", state.getSessionId());
-            conversationService.appendAssistant(conversationId, content, status, ext);
+            String conversationId = state.getConversationId();
+            if (conversationId != null
+                    && conversationService.appendAssistant(conversationId, content, status, ext) != null) {
+                return;
+            }
+            // 对话在运行中被删/过期或首写未成功：重建并补写问答对（归一链不断档）
+            persistConversationQuestion(definition, state, payload, turnQuestion);
+            String rebuilt = state.getConversationId();
+            if (rebuilt != null) {
+                conversationService.appendAssistant(rebuilt, content, status, ext);
+            }
         } catch (Exception e) {
             log.warn("agent 会话对话落盘失败, agent={}, error={}", definition.agentKey(), e.getMessage());
         }

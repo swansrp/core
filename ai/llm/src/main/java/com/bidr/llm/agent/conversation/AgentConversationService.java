@@ -1,6 +1,7 @@
 package com.bidr.llm.agent.conversation;
 
 import com.bidr.platform.redis.service.RedisService;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.model.chat.ChatModel;
 import lombok.extern.slf4j.Slf4j;
@@ -64,6 +65,20 @@ public class AgentConversationService {
      * 访问人索引 key 前缀：llm:agent:conversation:index:{operator}（zset，score=updateTime）
      */
     private static final String KEY_INDEX = "llm:agent:conversation:index:";
+
+    /**
+     * 置顶对话持久索引前缀：llm:agent:conversation:pinned:{operator}（zset，无 TTL）
+     * ——普通索引整体会随保留期过期，置顶对话必须另持一条不过期的索引，避免被后台清理带掉。
+     */
+    private static final String KEY_PINNED_INDEX = "llm:agent:conversation:pinned:";
+
+    /**
+     * 访问人对话项目清单 key 前缀：llm:agent:conversation:folders:{operator}（JSON 数组，无 TTL）
+     */
+    private static final String KEY_FOLDERS = "llm:agent:conversation:folders:";
+
+    /** 项目名称长度上限 */
+    private static final int FOLDER_NAME_MAX_CHARS = 30;
 
     private final ObjectProvider<RedisService> redisProvider;
 
@@ -315,34 +330,58 @@ public class AgentConversationService {
             return new ArrayList<>();
         }
         List<String> indexKeys = new ArrayList<>();
+        List<String> pinnedIndexKeys = new ArrayList<>();
         if (allScope) {
             Set<String> scanned = redis.keysByPattern(KEY_INDEX + "*");
             if (scanned != null) {
                 indexKeys.addAll(scanned);
             }
+            Set<String> scannedPinned = redis.keysByPattern(KEY_PINNED_INDEX + "*");
+            if (scannedPinned != null) {
+                pinnedIndexKeys.addAll(scannedPinned);
+            }
         } else {
-            indexKeys.add(KEY_INDEX + (StringUtils.hasText(operator) ? operator : DEFAULT_OPERATOR));
+            String op = normalizeOperator(operator);
+            indexKeys.add(KEY_INDEX + op);
+            pinnedIndexKeys.add(KEY_PINNED_INDEX + op);
+        }
+        // 普通索引（可过期）∪ 置顶索引（持久）：置顶对话即使普通索引过期也仍能被列出
+        Map<String, Set<String>> keyMembers = new LinkedHashMap<>();
+        Set<String> allIds = new LinkedHashSet<>();
+        for (String key : indexKeys) {
+            Set<String> ids = redis.zSetRange(key, 0, -1, String.class);
+            if (ids != null && !ids.isEmpty()) {
+                keyMembers.put(key, new LinkedHashSet<>(ids));
+                allIds.addAll(ids);
+            }
+        }
+        for (String key : pinnedIndexKeys) {
+            Set<String> ids = redis.zSetRange(key, 0, -1, String.class);
+            if (ids != null && !ids.isEmpty()) {
+                keyMembers.put(key, new LinkedHashSet<>(ids));
+                allIds.addAll(ids);
+            }
         }
         List<AgentConversation> result = new ArrayList<>();
-        for (String indexKey : indexKeys) {
-            Set<String> conversationIds = redis.zSetRange(indexKey, 0, -1, String.class);
-            if (conversationIds == null || conversationIds.isEmpty()) {
+        Set<String> stale = new HashSet<>();
+        for (String conversationId : allIds) {
+            AgentConversation conversation = getConversation(conversationId);
+            if (conversation == null) {
+                stale.add(conversationId);
                 continue;
             }
-            Set<String> stale = new HashSet<>();
-            for (String conversationId : conversationIds) {
-                AgentConversation conversation = getConversation(conversationId);
-                if (conversation == null) {
-                    stale.add(conversationId);
-                    continue;
-                }
-                if (StringUtils.hasText(agentCode) && !agentCode.trim().equals(conversation.getAgentCode())) {
-                    continue;
-                }
-                result.add(listView(conversation));
+            if (StringUtils.hasText(agentCode) && !agentCode.trim().equals(conversation.getAgentCode())) {
+                continue;
             }
-            if (!stale.isEmpty()) {
-                redis.zSetRemoveBySet(indexKey, stale);
+            result.add(listView(conversation));
+        }
+        if (!stale.isEmpty()) {
+            for (Map.Entry<String, Set<String>> entry : keyMembers.entrySet()) {
+                Set<String> toRemove = new HashSet<>(entry.getValue());
+                toRemove.retainAll(stale);
+                if (!toRemove.isEmpty()) {
+                    redis.zSetRemoveBySet(entry.getKey(), toRemove);
+                }
             }
         }
         // 显式按最近活跃倒序（新→旧），不依赖 zset 返回顺序（跨索引聚合时无序可言）
@@ -383,7 +422,183 @@ public class AgentConversationService {
             return;
         }
         redis.delete(KEY_DETAIL + conversationId);
-        redis.zSetRemoveBySet(KEY_INDEX + conversation.getOperator(), Collections.singleton(conversationId));
+        String op = normalizeOperator(conversation.getOperator());
+        redis.zSetRemoveBySet(KEY_INDEX + op, Collections.singleton(conversationId));
+        redis.zSetRemove(KEY_PINNED_INDEX + op, conversationId);
+    }
+
+    /**
+     * 重命名历史对话（仅本人）：只改标题，不推动 updateTime（避免改名把条目顶到最前）
+     */
+    public synchronized AgentConversation renameConversation(String conversationId, String title, String operator) {
+        AgentConversation conversation = requireOwned(conversationId, operator, "只能重命名自己的对话");
+        String trimmed = title == null ? "" : title.trim();
+        if (!StringUtils.hasText(trimmed)) {
+            throw new IllegalArgumentException("标题不能为空");
+        }
+        conversation.setTitle(truncate(trimmed));
+        save(conversation);
+        return conversation;
+    }
+
+    /**
+     * 置顶 / 取消置顶（仅本人）：只改个人展示态，不推动 updateTime
+     */
+    public synchronized AgentConversation pinConversation(String conversationId, boolean pinned, String operator) {
+        AgentConversation conversation = requireOwned(conversationId, operator, "只能操作自己的对话");
+        conversation.setPinned(pinned);
+        save(conversation);
+        return conversation;
+    }
+
+    private AgentConversation requireOwned(String conversationId, String operator, String deniedMessage) {
+        AgentConversation conversation = getConversation(conversationId);
+        if (conversation == null) {
+            throw new IllegalArgumentException("对话不存在或已过期");
+        }
+        if (!conversation.getOperator().equals(normalizeOperator(operator))) {
+            throw new IllegalArgumentException(deniedMessage);
+        }
+        return conversation;
+    }
+
+    // ==================== 对话项目（文件夹） ====================
+
+    /** 当前访问人的对话项目清单（按创建序返回；前端按项目内对话最近活跃时间排序） */
+    public List<AgentConversationFolder> listFolders(String operator) {
+        RedisService redis = redisProvider.getIfAvailable();
+        if (redis == null) {
+            return new ArrayList<>();
+        }
+        String json = redis.get(KEY_FOLDERS + normalizeOperator(operator), String.class);
+        if (!StringUtils.hasText(json)) {
+            return new ArrayList<>();
+        }
+        try {
+            List<AgentConversationFolder> list = objectMapper.readValue(json,
+                    new TypeReference<List<AgentConversationFolder>>() { });
+            return list == null ? new ArrayList<>() : list;
+        } catch (Exception e) {
+            log.warn("读取对话项目失败, operator={}, error={}", operator, e.getMessage());
+            return new ArrayList<>();
+        }
+    }
+
+    /** 新建项目（仅本人空间内隔离；同名拒绝） */
+    public synchronized AgentConversationFolder createFolder(String name, String operator) {
+        String folderName = normalizeFolderName(name);
+        List<AgentConversationFolder> folders = listFolders(operator);
+        for (AgentConversationFolder folder : folders) {
+            if (folderName.equals(folder.getName())) {
+                throw new IllegalArgumentException("已存在同名项目：" + folderName);
+            }
+        }
+        AgentConversationFolder folder = new AgentConversationFolder();
+        folder.setFolderId(UUID.randomUUID().toString());
+        folder.setName(folderName);
+        folder.setCreateTime(System.currentTimeMillis());
+        folders.add(folder);
+        saveFolders(operator, folders);
+        return folder;
+    }
+
+    /** 重命名项目 */
+    public synchronized AgentConversationFolder renameFolder(String folderId, String name, String operator) {
+        String folderName = normalizeFolderName(name);
+        List<AgentConversationFolder> folders = listFolders(operator);
+        AgentConversationFolder target = null;
+        for (AgentConversationFolder folder : folders) {
+            if (folderId != null && folderId.equals(folder.getFolderId())) {
+                target = folder;
+                continue;
+            }
+            if (folderName.equals(folder.getName())) {
+                throw new IllegalArgumentException("已存在同名项目：" + folderName);
+            }
+        }
+        if (target == null) {
+            throw new IllegalArgumentException("项目不存在或已删除");
+        }
+        target.setName(folderName);
+        saveFolders(operator, folders);
+        return target;
+    }
+
+    /** 删除项目：只删项目本身，项目内对话移出到未分组（不删对话） */
+    public synchronized void deleteFolder(String folderId, String operator) {
+        if (!StringUtils.hasText(folderId)) {
+            return;
+        }
+        List<AgentConversationFolder> folders = listFolders(operator);
+        boolean removed = folders.removeIf(folder -> folderId.equals(folder.getFolderId()));
+        if (!removed) {
+            return;
+        }
+        saveFolders(operator, folders);
+        RedisService redis = redisProvider.getIfAvailable();
+        if (redis == null) {
+            return;
+        }
+        String op = normalizeOperator(operator);
+        Set<String> ids = new LinkedHashSet<>();
+        Set<String> regular = redis.zSetRange(KEY_INDEX + op, 0, -1, String.class);
+        if (regular != null) {
+            ids.addAll(regular);
+        }
+        Set<String> pinned = redis.zSetRange(KEY_PINNED_INDEX + op, 0, -1, String.class);
+        if (pinned != null) {
+            ids.addAll(pinned);
+        }
+        for (String id : ids) {
+            AgentConversation conversation = getConversation(id);
+            if (conversation != null && folderId.equals(conversation.getFolderId())) {
+                conversation.setFolderId(null);
+                save(conversation);
+            }
+        }
+    }
+
+    /** 把对话移动到项目（folderId 空＝移出项目/未分组） */
+    public synchronized AgentConversation assignConversationFolder(String conversationId, String folderId, String operator) {
+        AgentConversation conversation = requireOwned(conversationId, operator, "只能操作自己的对话");
+        String target = StringUtils.hasText(folderId) ? folderId.trim() : null;
+        if (target != null) {
+            boolean exists = listFolders(operator).stream()
+                    .anyMatch(folder -> target.equals(folder.getFolderId()));
+            if (!exists) {
+                throw new IllegalArgumentException("项目不存在或已删除");
+            }
+        }
+        conversation.setFolderId(target);
+        save(conversation);
+        return conversation;
+    }
+
+    private String normalizeFolderName(String name) {
+        String trimmed = name == null ? "" : name.trim();
+        if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException("项目名称不能为空");
+        }
+        if (trimmed.length() > FOLDER_NAME_MAX_CHARS) {
+            throw new IllegalArgumentException("项目名称不能超过 " + FOLDER_NAME_MAX_CHARS + " 个字");
+        }
+        return trimmed;
+    }
+
+    private void saveFolders(String operator, List<AgentConversationFolder> folders) {
+        RedisService redis = redisProvider.getIfAvailable();
+        if (redis == null) {
+            return;
+        }
+        try {
+            redis.set(KEY_FOLDERS + normalizeOperator(operator), objectMapper.writeValueAsString(folders));
+        } catch (Exception e) {
+            log.warn("保存对话项目失败, operator={}, error={}", operator, e.getMessage());
+        }
+    }
+
+    private static String normalizeOperator(String operator) {
+        return StringUtils.hasText(operator) ? operator : DEFAULT_OPERATOR;
     }
 
     /**
@@ -411,10 +626,26 @@ public class AgentConversationService {
         try {
             String json = objectMapper.writeValueAsString(conversation);
             int ttlSeconds = retentionDaysFor(conversation.getAgentCode()) * 24 * 3600;
-            redis.set(KEY_DETAIL + conversation.getConversationId(), ttlSeconds, json);
-            String indexKey = KEY_INDEX + conversation.getOperator();
-            redis.zSetAdd(indexKey, conversation.getConversationId(), conversation.getUpdateTime());
+            boolean pinned = Boolean.TRUE.equals(conversation.getPinned());
+            String detailKey = KEY_DETAIL + conversation.getConversationId();
+            if (pinned) {
+                // 置顶对话不设过期时间（重写覆盖同时清掉既有 TTL），后台不会被保留期清掉
+                redis.set(detailKey, json);
+            } else {
+                redis.set(detailKey, ttlSeconds, json);
+            }
+            String op = normalizeOperator(conversation.getOperator());
+            long score = conversation.getUpdateTime() == null
+                    ? System.currentTimeMillis() : conversation.getUpdateTime();
+            String indexKey = KEY_INDEX + op;
+            redis.zSetAdd(indexKey, conversation.getConversationId(), score);
             redis.expire(indexKey, ttlSeconds);
+            String pinnedKey = KEY_PINNED_INDEX + op;
+            if (pinned) {
+                redis.zSetAdd(pinnedKey, conversation.getConversationId(), score);
+            } else {
+                redis.zSetRemove(pinnedKey, conversation.getConversationId());
+            }
         } catch (Exception e) {
             log.warn("保存历史对话失败, conversationId={}, error={}", conversation.getConversationId(), e.getMessage());
         }
@@ -467,6 +698,8 @@ public class AgentConversationService {
         view.setAgentCode(conversation.getAgentCode());
         view.setOperator(conversation.getOperator());
         view.setTitle(conversation.getTitle());
+        view.setPinned(Boolean.TRUE.equals(conversation.getPinned()));
+        view.setFolderId(conversation.getFolderId());
         view.setCreateTime(conversation.getCreateTime());
         view.setUpdateTime(conversation.getUpdateTime());
         view.setMessageCount(conversation.getMessages().size());

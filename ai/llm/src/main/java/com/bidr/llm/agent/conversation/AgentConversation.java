@@ -27,8 +27,14 @@ public class AgentConversation {
     /** 访问人（对话按人隔离；免登回落 anonymous） */
     private String operator;
 
-    /** 对话标题（首问摘要，截断 50 字） */
+    /** 对话标题（首问摘要，截断 50 字；可被用户重命名） */
     private String title;
+
+    /** 是否置顶（用户个人历史列表展示态；缺省 null 视同未置顶；置顶对话不参与后台 TTL 过期） */
+    private Boolean pinned;
+
+    /** 所属对话项目/文件夹标识（null＝未分组，展示在「最近」） */
+    private String folderId;
 
     /** 创建时间（毫秒时间戳） */
     private Long createTime;

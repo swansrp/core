@@ -5,6 +5,7 @@ import com.bidr.llm.agent.registry.AgentDescriptor;
 import com.bidr.llm.agent.registry.AgentRegistryService;
 import com.bidr.llm.skill.SkillRatingRecord;
 import com.bidr.llm.skill.SkillRatingService;
+import com.bidr.platform.config.anno.ApiTrace;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -15,6 +16,7 @@ import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * Title: AgentConversationController
@@ -53,6 +55,8 @@ public class AgentConversationController {
      * scope=all 时跨发起人聚合（管理类页面看全量，列表项带 operator 区分归属；
      * 删除/评价仍限本人对话，服务端越权拦截不变）
      */
+    /** 高频轮询（工作台历史栏 10s 一次）：ApiTrace(log=false) 静默访问日志降噪 */
+    @ApiTrace(log = false)
     @GetMapping("/conversations")
     public List<AgentConversation> list(@RequestParam(name = "agentCode", required = false) String agentCode,
                                         @RequestParam(name = "scope", required = false) String scope) {
@@ -65,6 +69,60 @@ public class AgentConversationController {
     @GetMapping("/conversations/{conversationId}")
     public AgentConversation detail(@PathVariable("conversationId") String conversationId) {
         return agentConversationService.getConversation(conversationId);
+    }
+
+    /**
+     * 重命名历史对话（仅本人）
+     */
+    @PostMapping("/conversations/{conversationId}/title")
+    public AgentConversation rename(@PathVariable("conversationId") String conversationId,
+                                    @RequestBody(required = false) Map<String, String> body) {
+        return agentConversationService.renameConversation(conversationId,
+                body == null ? null : body.get("title"), operator());
+    }
+
+    /**
+     * 置顶 / 取消置顶（仅本人）
+     */
+    @PostMapping("/conversations/{conversationId}/pin")
+    public AgentConversation pin(@PathVariable("conversationId") String conversationId,
+                                 @RequestBody(required = false) Map<String, Object> body) {
+        Object raw = body == null ? null : body.get("pinned");
+        boolean pinned = Boolean.TRUE.equals(raw) || "true".equalsIgnoreCase(String.valueOf(raw));
+        return agentConversationService.pinConversation(conversationId, pinned, operator());
+    }
+
+    /**
+     * 移动对话到项目/文件夹（folderId 空＝移出项目）
+     */
+    @PostMapping("/conversations/{conversationId}/folder")
+    public AgentConversation moveFolder(@PathVariable("conversationId") String conversationId,
+                                        @RequestBody(required = false) Map<String, String> body) {
+        return agentConversationService.assignConversationFolder(conversationId,
+                body == null ? null : body.get("folderId"), operator());
+    }
+
+    // ==================== 对话项目（文件夹） ====================
+
+    @GetMapping("/conversation-folders")
+    public List<AgentConversationFolder> folders() {
+        return agentConversationService.listFolders(operator());
+    }
+
+    @PostMapping("/conversation-folders")
+    public AgentConversationFolder createFolder(@RequestBody(required = false) Map<String, String> body) {
+        return agentConversationService.createFolder(body == null ? null : body.get("name"), operator());
+    }
+
+    @PostMapping("/conversation-folders/{folderId}/rename")
+    public AgentConversationFolder renameFolder(@PathVariable("folderId") String folderId,
+                                                @RequestBody(required = false) Map<String, String> body) {
+        return agentConversationService.renameFolder(folderId, body == null ? null : body.get("name"), operator());
+    }
+
+    @PostMapping("/conversation-folders/{folderId}/delete")
+    public void deleteFolder(@PathVariable("folderId") String folderId) {
+        agentConversationService.deleteFolder(folderId, operator());
     }
 
     /**
