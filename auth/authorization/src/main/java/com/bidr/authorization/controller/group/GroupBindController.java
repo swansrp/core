@@ -2,6 +2,7 @@ package com.bidr.authorization.controller.group;
 
 import com.bidr.authorization.annotation.auth.Auth;
 import com.bidr.authorization.annotation.auth.AuthLogin;
+import com.bidr.authorization.authz.GroupBindWriteHook;
 import com.bidr.authorization.dao.entity.AcGroupBind;
 import com.bidr.authorization.dao.repository.AcGroupBindService;
 import com.bidr.authorization.holder.AccountContext;
@@ -11,6 +12,7 @@ import com.bidr.kernel.utils.JsonUtil;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.web.bind.annotation.*;
 
 import javax.validation.constraints.NotBlank;
@@ -33,6 +35,14 @@ import java.util.stream.Collectors;
  * Controller 仅负责输入校验、调用 Service、输出格式化；事务与业务逻辑下沉到
  * {@link AcGroupBindService}（因 Resp.notice 本质是抛异常返回，Controller 上的
  * @Transactional 无法保证事务正常提交回滚）。
+ * <p>
+ * 🔴 写腿扩展缝（2026-12-21）：replace/bind-info 两条写腿此前仅登录闸，而 bindType
+ * 命名空间由各业务系统占用、框架不持业务语义——框架侧无法写死「谁能写哪个 bindType」。
+ * 现以 {@link GroupBindWriteHook} SPI 开缝（{@code ObjectProvider} 可选注入，缺省 no-op
+ * ＝现行为零变化；多实现逐个触发、任一抛 RuntimeException 即非零码拒绝、零落库），
+ * 宿主系统以 Spring bean 声明自己命名空间的写策略。🔴 钩子只拦通用 HTTP 通道，不拦
+ * {@code AcGroupBindService}（共享原语，业务内部正当调用不应被通道策略误伤）。
+ * 读腿维持登录闸（/my 显式 AuthLogin 同语义）。
  *
  * @author sharp
  * @since 2026/07/18
@@ -44,6 +54,9 @@ import java.util.stream.Collectors;
 public class GroupBindController {
 
     private final AcGroupBindService acGroupBindService;
+
+    /** 绑定写腿扩展缝（可选注入：无实现＝零行为变化；多实现并存逐个触发） */
+    private final ObjectProvider<GroupBindWriteHook> writeHooks;
 
     /**
      * 获取已绑定列表
@@ -104,6 +117,7 @@ public class GroupBindController {
             @RequestParam @NotNull(message = "未提供实体id") Object entityId,
             @RequestParam @NotBlank(message = "未提供绑定类型") String bindType,
             @RequestBody(required = false) List<Object> attachValues) {
+        writeHooks.stream().forEach(h -> h.beforeReplace(entityId, bindType, attachValues));
         acGroupBindService.replace(entityId, bindType, attachValues);
         Resp.notice("替换成功");
     }
@@ -127,6 +141,7 @@ public class GroupBindController {
             @RequestParam @NotBlank(message = "未提供绑定类型") String bindType,
             @RequestBody(required = false) Object data) {
         String extraJson = data == null ? null : JsonUtil.toJson(data);
+        writeHooks.stream().forEach(h -> h.beforeUpdateInfo(entityId, attachId, bindType, extraJson));
         acGroupBindService.upsertBindInfo(entityId, attachId, bindType, extraJson);
         Resp.notice("修改信息成功");
     }
