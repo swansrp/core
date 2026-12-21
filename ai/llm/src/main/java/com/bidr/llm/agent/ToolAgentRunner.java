@@ -743,15 +743,23 @@ public class ToolAgentRunner {
         return args;
     }
 
-    /** 工具异常转模型可读错误文本：无 message 的异常（如 NPE）补首个堆栈帧位置 */
+    /** 工具异常转模型可读错误文本：无 message 的异常（如 NPE）补首个堆栈帧位置。
+     *  ServiceException＝业务规则拒绝（权限不足/状态不允许/参数取值等确定性判定，业务码语义见调用方
+     *  错误文案）——不能套「调整参数后重试」的通用引导：权限/状态类重试无效，改让模型按错误语义处理。 */
     private static String toolErrorText(String toolName, Throwable t) {
         String msg = t.getMessage();
         if (msg == null || msg.trim().isEmpty()) {
             StackTraceElement[] st = t.getStackTrace();
             msg = st != null && st.length > 0 ? "发生在 " + st[0] : "无详细错误信息";
         }
-        return "【工具调用失败】" + toolName + " 执行异常：" + t.getClass().getSimpleName() + "：" + msg
-                + "。请根据错误信息调整参数后重试一次；仍失败则改用其他途径，不要重复相同的错误调用";
+        String tail;
+        if (t instanceof com.bidr.kernel.exception.ServiceException) {
+            tail = "。该错误为业务规则拒绝：请按错误信息处理——若为参数取值问题可修正后重试一次；"
+                    + "若为权限不足或状态不允许，换参数重试无效，请直接告知用户，不要重复相同调用";
+        } else {
+            tail = "。请根据错误信息调整参数后重试一次；仍失败则改用其他途径，不要重复相同的错误调用";
+        }
+        return "【工具调用失败】" + toolName + " 执行异常：" + t.getClass().getSimpleName() + "：" + msg + tail;
     }
 
     /** 按工具名定位 @Tool 方法（找不到返回 null，由执行层回错误文本给 LLM 自纠） */

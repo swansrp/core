@@ -162,6 +162,30 @@ public class ToolAgentRunnerFunctionalToolTest {
                 text.contains("请根据错误信息调整参数后重试一次"));
     }
 
+    /** 业务规则拒绝（ServiceException）：不引导「调整参数重试」——权限/状态类重试无效，直接告知用户 */
+    @Test
+    public void 业务规则拒绝的错误文案不引导调参重试() {
+        FunctionalTool denied = FunctionalTool.of("denied", "always forbidden",
+                objectParams("text", "string"),
+                args -> {
+                    throw new com.bidr.kernel.exception.ServiceException("无权查看该内容（受限页面规则）");
+                });
+        RecordingListener listener = new RecordingListener();
+        ScriptedModel model = new ScriptedModel(
+                ScriptedModel.Step.tool("c1", "denied", "{\"text\":\"x\"}"),
+                ScriptedModel.Step.done("结论：已完成"));
+
+        new ToolAgentRunner().run(model, null, "调一下 denied", Collections.emptyList(),
+                Collections.singletonList(denied), new AgentLoopOptions(5, 20), listener);
+
+        String text = listener.toolResults.get(0);
+        Assert.assertTrue("原始错误信息保留: " + text, text.contains("无权查看该内容（受限页面规则）"));
+        Assert.assertTrue("不让模型换参数硬试: " + text,
+                text.contains("换参数重试无效，请直接告知用户，不要重复相同调用"));
+        Assert.assertFalse("不得再出现旧的「调整参数后重试」引导: " + text,
+                text.contains("请根据错误信息调整参数后重试一次"));
+    }
+
     @Test
     public void 参数不是JSON对象时与反射腿同条解析失败文案() {
         FunctionalTool strict = FunctionalTool.of("strict", "needs an object",
