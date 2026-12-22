@@ -86,9 +86,22 @@ public class RawSseStreamingChatModel {
     private final Integer thinkingBudget;
     private final ObjectMapper om = new ObjectMapper();
 
-    /** HTTP 客户端按配置签名缓存，配置热变化时重建（同 Refreshable 系列口径） */
-    private volatile String clientSig;
-    private volatile OkHttpClient client;
+    /**
+     * HTTP 客户端按配置签名多槽缓存（2026-12-23，一人一 Key）：单槽 volatile 在多用户 Key 并发
+     * 轮换下会互相顶掉、每请求重建 OkHttpClient——改为按签名缓存，超上限整体清空
+     * （同 RefreshableChatModel 的用户级缓存口径）。
+     */
+    private static final int CLIENT_CACHE_MAX = 32;
+
+    private final java.util.concurrent.ConcurrentHashMap<String, OkHttpClient> clients =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 缓存超限整体清空（下次调用按当前签名重建；防长尾用户 Key 撑爆内存） */
+    private void evictClientsIfOverflow() {
+        if (clients.size() > CLIENT_CACHE_MAX) {
+            clients.clear();
+        }
+    }
 
     public RawSseStreamingChatModel(ModelConfigProvider provider, String purpose, Proxy proxy) {
         this(provider, purpose, proxy, null);
@@ -129,18 +142,16 @@ public class RawSseStreamingChatModel {
             // 总时长仍由 callTimeout 控制（慢但持续吐数据的长生成不受影响）
             long idleSecs = Math.min(timeoutSecs, idleCapSeconds);
             idleSeconds = idleSecs;
+            evictClientsIfOverflow();
             String sig = baseUrl + "|" + modelName + "|" + timeoutSecs + "|" + idleSecs + "|" + apiKey;
-            if (client == null || !sig.equals(clientSig)) {
-                client = new OkHttpClient.Builder()
-                        .proxy(proxy)
-                        .connectTimeout(Duration.ofSeconds(Math.min(timeoutSecs, 30)))
-                        .writeTimeout(Duration.ofSeconds(timeoutSecs))
-                        .readTimeout(Duration.ofSeconds(idleSecs))
-                        // 全调用上限：流式整体时长受控（同 AGENT 用途超时口径）
-                        .callTimeout(Duration.ofSeconds(timeoutSecs))
-                        .build();
-                clientSig = sig;
-            }
+            OkHttpClient streamClient = clients.computeIfAbsent(sig, k -> new OkHttpClient.Builder()
+                    .proxy(proxy)
+                    .connectTimeout(Duration.ofSeconds(Math.min(timeoutSecs, 30)))
+                    .writeTimeout(Duration.ofSeconds(timeoutSecs))
+                    .readTimeout(Duration.ofSeconds(idleSecs))
+                    // 全调用上限：流式整体时长受控（同 AGENT 用途超时口径）
+                    .callTimeout(Duration.ofSeconds(timeoutSecs))
+                    .build());
             String body = buildRequestBody(modelName, messages, toolSpecs);
             String url = trimEnd(baseUrl, '/') + "/chat/completions";
             Request request = new Request.Builder()
@@ -149,7 +160,7 @@ public class RawSseStreamingChatModel {
                     .header("Accept", "text/event-stream")
                     .post(RequestBody.create(body, JSON_TYPE))
                     .build();
-            client.newCall(request).enqueue(new Callback() {
+            streamClient.newCall(request).enqueue(new Callback() {
                 @Override
                 public void onFailure(Call call, java.io.IOException e) {
                     sink.onError(toError(e));

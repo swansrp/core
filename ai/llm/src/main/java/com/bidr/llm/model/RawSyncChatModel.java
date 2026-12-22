@@ -94,8 +94,15 @@ public class RawSyncChatModel implements ChatModel {
     private final ObjectMapper om = new ObjectMapper();
 
     /** HTTP 客户端按连接参数签名缓存，配置热变化时重建（同 RawSse 口径） */
-    private volatile String clientSig;
-    private volatile OkHttpClient client;
+    /**
+     * 连接客户端按签名多槽缓存（2026-12-23，一人一 Key）：单槽 volatile 在多用户 Key 并发轮换下
+     * 会互相顶掉、每请求重建 OkHttpClient——改为按签名缓存，超上限整体清空（同 RefreshableChatModel
+     * 的用户级缓存口径）。
+     */
+    private static final int CLIENT_CACHE_MAX = 32;
+
+    private final java.util.concurrent.ConcurrentHashMap<String, OkHttpClient> clients =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     /** 无附加参数的同步模型（不带扩展参数、不带上限、不重试） */
     public RawSyncChatModel(ModelConfigProvider provider, String purposeType, Proxy proxy) {
@@ -231,21 +238,23 @@ public class RawSyncChatModel implements ChatModel {
 
     /** 连接参数签名（含 Key）：变化即重建客户端，配置改了下次调用生效 */
     private OkHttpClient clientOf(String baseUrl, String modelName, long timeoutSecs, String apiKey) {
+        evictClientsIfOverflow();
         String sig = baseUrl + "|" + modelName + "|" + timeoutSecs + "|" + apiKey;
-        OkHttpClient cached = client;
-        if (cached == null || !sig.equals(clientSig)) {
-            cached = new OkHttpClient.Builder()
-                    .proxy(proxy)
-                    .connectTimeout(Duration.ofSeconds(Math.min(timeoutSecs, 30)))
-                    .writeTimeout(Duration.ofSeconds(timeoutSecs))
-                    // 同步读超时取全量超时：思考型模型在思考阶段可能长时间无字节，空闲护栏会误杀
-                    .readTimeout(Duration.ofSeconds(timeoutSecs))
-                    .callTimeout(Duration.ofSeconds(timeoutSecs))
-                    .build();
-            client = cached;
-            clientSig = sig;
+        return clients.computeIfAbsent(sig, k -> new OkHttpClient.Builder()
+                .proxy(proxy)
+                .connectTimeout(Duration.ofSeconds(Math.min(timeoutSecs, 30)))
+                .writeTimeout(Duration.ofSeconds(timeoutSecs))
+                // 同步读超时取全量超时：思考型模型在思考阶段可能长时间无字节，空闲护栏会误杀
+                .readTimeout(Duration.ofSeconds(timeoutSecs))
+                .callTimeout(Duration.ofSeconds(timeoutSecs))
+                .build());
+    }
+
+    /** 缓存超限整体清空（下次调用按当前签名重建；防长尾用户 Key 撑爆内存） */
+    private void evictClientsIfOverflow() {
+        if (clients.size() > CLIENT_CACHE_MAX) {
+            clients.clear();
         }
-        return cached;
     }
 
     /**
