@@ -1,6 +1,7 @@
 package com.bidr.llm.model;
 
 import com.bidr.llm.provider.ModelConfigProvider;
+import com.bidr.llm.usage.ModelCallContext;
 import com.bidr.llm.usage.ModelCallContexts;
 import com.bidr.llm.usage.ModelUsageFacts;
 import com.bidr.llm.usage.ModelUsageReporter;
@@ -161,34 +162,50 @@ public class RawSyncChatModel implements ChatModel {
 
     private ChatResponse callOnce(List<ChatMessage> messages, List<ToolSpecification> specs) {
         String baseUrl = provider.getBaseUrl(purposeType);
-        String apiKey = provider.getApiKey(purposeType, null);
         String modelName = provider.getModelName(purposeType);
         long timeoutSecs = provider.getTimeoutSeconds(purposeType);
-        // 指纹在发起线程算好往下带：只有这里见过明文 key，台账侧拿到的一直是摘要
-        String keyFingerprint = ModelUsageReporter.keyFingerprint(apiKey);
-        OkHttpClient http = clientOf(baseUrl, modelName, timeoutSecs, apiKey);
+        // 计费载体快照（2026-12-23，BILLING-PLAN §4.0）：业务侧经 ModelCallContext 提供
+        // body.user 与出站附加头；未提供时与旧版逐字节一致（不带 user、不加头）
+        ModelCallContext callCtx = ModelCallContexts.current();
+        String billingUser = ModelRequestHeaders.billingUserOf(callCtx);
 
         String body;
         try {
-            body = buildRequestBody(modelName, messages, specs);
+            body = buildRequestBody(modelName, messages, specs, billingUser);
         } catch (Exception e) {
             throw new IllegalStateException("LLM 同步请求体组装失败: " + e.getMessage(), e);
         }
-        Request request = new Request.Builder()
-                .url(trimEnd(baseUrl, '/') + "/chat/completions")
-                .header("Authorization", "Bearer " + apiKey)
-                .post(RequestBody.create(body, JSON_TYPE))
-                .build();
-
+        String apiKey = provider.getApiKey(purposeType, null);
+        // 指纹在发起线程算好往下带：只有这里见过明文 key，台账侧拿到的一直是摘要
+        String keyFingerprint = ModelUsageReporter.keyFingerprint(apiKey);
         long startMs = System.currentTimeMillis();
         String raw;
         int code;
-        try (okhttp3.Response resp = http.newCall(request).execute()) {
-            code = resp.code();
-            ResponseBody respBody = resp.body();
-            raw = respBody == null ? "" : respBody.string();
-        } catch (IOException e) {
-            throw new RetryableFailure("LLM 同步调用网络异常: " + e.getMessage(), e);
+        int authRetry = 0;
+        while (true) {
+            OkHttpClient http = clientOf(baseUrl, modelName, timeoutSecs, apiKey);
+            Request.Builder rb = new Request.Builder()
+                    .url(trimEnd(baseUrl, '/') + "/chat/completions")
+                    .header("Authorization", "Bearer " + apiKey);
+            ModelRequestHeaders.apply(rb, callCtx);
+            Request request = rb.post(RequestBody.create(body, JSON_TYPE)).build();
+            try (okhttp3.Response resp = http.newCall(request).execute()) {
+                code = resp.code();
+                ResponseBody respBody = resp.body();
+                raw = respBody == null ? "" : respBody.string();
+            } catch (IOException e) {
+                throw new RetryableFailure("LLM 同步调用网络异常: " + e.getMessage(), e);
+            }
+            if (code == 401 && authRetry == 0) {
+                String freshKey = refreshOn401(apiKey);
+                if (freshKey != null) {
+                    apiKey = freshKey;
+                    keyFingerprint = ModelUsageReporter.keyFingerprint(apiKey);
+                    authRetry++;
+                    continue;
+                }
+            }
+            break;
         }
         long costMs = System.currentTimeMillis() - startMs;
 
@@ -236,6 +253,20 @@ public class RawSyncChatModel implements ChatModel {
                 .build();
     }
 
+    /** 401 自愈：provider.refreshApiKey 返回与旧 Key 不同的新 Key 时重试一次（失败则按 401 原样抛出） */
+    private String refreshOn401(String staleApiKey) {
+        try {
+            String fresh = provider.refreshApiKey(purposeType, null, staleApiKey);
+            if (fresh != null && !fresh.trim().isEmpty() && !fresh.equals(staleApiKey)) {
+                log.warn("[{}-SYNC] 收到 401，已刷新用户 Key 并重试一次", purposeType);
+                return fresh;
+            }
+        } catch (Exception e) {
+            log.warn("[{}-SYNC] 401 刷新 Key 失败（按 401 抛出）: {}", purposeType, e.getMessage());
+        }
+        return null;
+    }
+
     /** 连接参数签名（含 Key）：变化即重建客户端，配置改了下次调用生效 */
     private OkHttpClient clientOf(String baseUrl, String modelName, long timeoutSecs, String apiKey) {
         evictClientsIfOverflow();
@@ -263,6 +294,12 @@ public class RawSyncChatModel implements ChatModel {
      */
     String buildRequestBody(String modelName, List<ChatMessage> messages,
                             List<ToolSpecification> toolSpecs) throws Exception {
+        return buildRequestBody(modelName, messages, toolSpecs, null);
+    }
+
+    /** 请求体组装重载（带计费对象 billingUser → 顶层 user 字段；null/空白＝不携带） */
+    String buildRequestBody(String modelName, List<ChatMessage> messages,
+                            List<ToolSpecification> toolSpecs, String billingUser) throws Exception {
         ObjectNode root = om.createObjectNode();
         // 扩展参数先写、核心字段后覆盖：调用方误传保留字段时以核心组装为准（防请求被写坏）
         if (extraBody != null) {
@@ -273,6 +310,9 @@ public class RawSyncChatModel implements ChatModel {
             }
         }
         root.put("model", modelName);
+        if (billingUser != null && !billingUser.trim().isEmpty()) {
+            root.put("user", billingUser.trim());
+        }
         if (maxTokens != null && maxTokens > 0) {
             root.put("max_tokens", maxTokens);
         }

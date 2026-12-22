@@ -11,6 +11,8 @@ import com.bidr.llm.agent.sandbox.SessionSandboxFetchTool;
 import com.bidr.llm.agent.sandbox.SessionSandboxPutAttachmentTool;
 import com.bidr.llm.agent.sandbox.SessionSandboxRunTool;
 import com.bidr.llm.agent.session.AgentSessionContext;
+import com.bidr.llm.usage.ModelCallContext;
+import com.bidr.llm.usage.ModelCallContextEnricher;
 import com.bidr.llm.usage.ModelCallContexts;
 import dev.langchain4j.model.chat.ChatModel;
 import lombok.extern.slf4j.Slf4j;
@@ -215,7 +217,20 @@ public abstract class AbstractToolLoopAgent<S> implements AutonomousAgentDefinit
         // 用量计量的身份锚点（M14 棒5）：整场循环期间本线程带会话身份，模型层收口时现读；
         // 循环里的同步调用发生在 llm-call 子线程，那一跳由 ToolAgentRunner 显式把快照带过去。
         // 线程池会复用线程，clear 必须在 finally——漏一次就是把上一场的身份写给下一场
-        ModelCallContexts.set(ctx.usageIdentity());
+        // 计费载体富化（2026-12-23）：业务若注册 ModelCallContextEnricher，先补 billingUser/请求头
+        ModelCallContext identity = ctx.usageIdentity();
+        ModelCallContextEnricher enricher = beanOrNull(ModelCallContextEnricher.class);
+        if (enricher != null) {
+            try {
+                ModelCallContext enriched = enricher.enrich(identity);
+                if (enriched != null) {
+                    identity = enriched;
+                }
+            } catch (Exception e) {
+                log.warn("ModelCallContextEnricher 富化失败（按原身份继续）: {}", e.getMessage());
+            }
+        }
+        ModelCallContexts.set(identity);
         try {
             // 业务工具 + 框架工具合并：重复/同名的裁决在 ToolAgentRunner 一处收口，本类只做并集
             List<Object> mergedTools = new ArrayList<>();

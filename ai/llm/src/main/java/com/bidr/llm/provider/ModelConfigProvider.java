@@ -67,4 +67,19 @@ public interface ModelConfigProvider {
     default java.util.List<String> listModelNames(String purposeType) {
         return java.util.Collections.emptyList();
     }
+
+    /**
+     * 401 自愈钩子（一人一 Key，2026-12-23）：模型调用收到 HTTP 401 时由 Raw 三腿回调，
+     * 业务侧可借此换发/重新同步该用户 Key 并返回新 Key（与 {@code staleApiKey} 不同即重试一次）。
+     * <p>默认返回 null＝不支持自愈（行为与旧版逐字节一致：401 直接按请求侧错误抛出）。
+     * 业务实现可抛异常表达"不可自愈的具体原因"（如用户已禁用/需到门户重生成）。</p>
+     *
+     * @param purposeType 用途（AGENT/VISION/...）
+     * @param userId      用户 id（可空；Raw 腿当前传 null，业务实现可从线程上下文解析）
+     * @param staleApiKey 刚被网关拒绝的 Key 明文（仅用于比对是否换新，实现不得记日志）
+     * @return 新 Key 明文；null/与 staleApiKey 相同＝不重试
+     */
+    default String refreshApiKey(String purposeType, Long userId, String staleApiKey) {
+        return null;
+    }
 }

@@ -1,6 +1,7 @@
 package com.bidr.llm.model;
 
 import com.bidr.llm.provider.ModelConfigProvider;
+import com.bidr.llm.usage.ModelCallContext;
 import com.bidr.llm.usage.ModelCallContexts;
 import com.bidr.llm.usage.ModelUsageFacts;
 import com.bidr.llm.usage.ModelUsageReporter;
@@ -135,32 +136,46 @@ public class RawVisionChatModel {
 
     private String callOnce(String systemPrompt, String userPrompt, List<VisionImage> images) {
         String baseUrl = provider.getBaseUrl(purposeType);
-        String apiKey = provider.getApiKey(purposeType, null);
         String modelName = provider.getModelName(purposeType);
         long timeoutSecs = provider.getTimeoutSeconds(purposeType);
-        OkHttpClient http = clientOf(baseUrl, modelName, timeoutSecs, apiKey);
+        // 计费载体快照（2026-12-23，BILLING-PLAN §4.0）：与 RawSync 同口径（未提供＝旧版零变化）
+        ModelCallContext callCtx = ModelCallContexts.current();
+        String billingUser = ModelRequestHeaders.billingUserOf(callCtx);
 
         String body;
         try {
-            body = buildRequestBody(modelName, systemPrompt, userPrompt, images);
+            body = buildRequestBody(modelName, systemPrompt, userPrompt, images, billingUser);
         } catch (Exception e) {
             throw new IllegalStateException("LLM 视觉请求体组装失败: " + e.getMessage(), e);
         }
-        Request request = new Request.Builder()
-                .url(trimEnd(baseUrl, '/') + "/chat/completions")
-                .header("Authorization", "Bearer " + apiKey)
-                .post(RequestBody.create(body, JSON_TYPE))
-                .build();
-
+        String apiKey = provider.getApiKey(purposeType, null);
         long startMs = System.currentTimeMillis();
         String raw;
         int code;
-        try (okhttp3.Response resp = http.newCall(request).execute()) {
-            code = resp.code();
-            ResponseBody respBody = resp.body();
-            raw = respBody == null ? "" : respBody.string();
-        } catch (IOException e) {
-            throw new RetryableFailure("LLM 视觉调用网络异常: " + e.getMessage(), e);
+        int authRetry = 0;
+        while (true) {
+            OkHttpClient http = clientOf(baseUrl, modelName, timeoutSecs, apiKey);
+            Request.Builder rb = new Request.Builder()
+                    .url(trimEnd(baseUrl, '/') + "/chat/completions")
+                    .header("Authorization", "Bearer " + apiKey);
+            ModelRequestHeaders.apply(rb, callCtx);
+            Request request = rb.post(RequestBody.create(body, JSON_TYPE)).build();
+            try (okhttp3.Response resp = http.newCall(request).execute()) {
+                code = resp.code();
+                ResponseBody respBody = resp.body();
+                raw = respBody == null ? "" : respBody.string();
+            } catch (IOException e) {
+                throw new RetryableFailure("LLM 视觉调用网络异常: " + e.getMessage(), e);
+            }
+            if (code == 401 && authRetry == 0) {
+                String freshKey = refreshOn401(apiKey);
+                if (freshKey != null) {
+                    apiKey = freshKey;
+                    authRetry++;
+                    continue;
+                }
+            }
+            break;
         }
         long costMs = System.currentTimeMillis() - startMs;
 
@@ -213,6 +228,20 @@ public class RawVisionChatModel {
         return text;
     }
 
+    /** 401 自愈：provider.refreshApiKey 返回与旧 Key 不同的新 Key 时重试一次 */
+    private String refreshOn401(String staleApiKey) {
+        try {
+            String fresh = provider.refreshApiKey(purposeType, null, staleApiKey);
+            if (fresh != null && !fresh.trim().isEmpty() && !fresh.equals(staleApiKey)) {
+                log.warn("[{}-VISION] 收到 401，已刷新用户 Key 并重试一次", purposeType);
+                return fresh;
+            }
+        } catch (Exception e) {
+            log.warn("[{}-VISION] 401 刷新 Key 失败（按 401 抛出）: {}", purposeType, e.getMessage());
+        }
+        return null;
+    }
+
     /** 连接参数签名（含 Key）：变化即重建客户端，配置改了下次调用生效 */
     private OkHttpClient clientOf(String baseUrl, String modelName, long timeoutSecs, String apiKey) {
         evictClientsIfOverflow();
@@ -239,6 +268,12 @@ public class RawVisionChatModel {
      */
     String buildRequestBody(String modelName, String systemPrompt, String userPrompt,
                             List<VisionImage> images) throws Exception {
+        return buildRequestBody(modelName, systemPrompt, userPrompt, images, null);
+    }
+
+    /** 请求体组装重载（带计费对象 billingUser → 顶层 user 字段；null/空白＝不携带） */
+    String buildRequestBody(String modelName, String systemPrompt, String userPrompt,
+                            List<VisionImage> images, String billingUser) throws Exception {
         ObjectNode root = om.createObjectNode();
         if (extraBody != null) {
             for (Map.Entry<String, Object> e : extraBody.entrySet()) {
@@ -248,6 +283,9 @@ public class RawVisionChatModel {
             }
         }
         root.put("model", modelName);
+        if (billingUser != null && !billingUser.trim().isEmpty()) {
+            root.put("user", billingUser.trim());
+        }
         if (maxTokens != null && maxTokens > 0) {
             root.put("max_tokens", maxTokens);
         }

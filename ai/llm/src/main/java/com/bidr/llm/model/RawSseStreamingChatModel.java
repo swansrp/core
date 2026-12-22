@@ -119,6 +119,20 @@ public class RawSseStreamingChatModel {
         this.thinkingBudget = thinkingBudget;
     }
 
+    /** 401 自愈：provider.refreshApiKey 返回与旧 Key 不同的新 Key 时重试一次 */
+    private String refreshOn401(String staleApiKey) {
+        try {
+            String fresh = provider.refreshApiKey(purpose, null, staleApiKey);
+            if (fresh != null && !fresh.trim().isEmpty() && !fresh.equals(staleApiKey)) {
+                log.warn("[{}-SSE] 收到 401，已刷新用户 Key 并重试一次", purpose);
+                return fresh;
+            }
+        } catch (Exception e) {
+            log.warn("[{}-SSE] 401 刷新 Key 失败（按 401 抛出）: {}", purpose, e.getMessage());
+        }
+        return null;
+    }
+
     /** 测试注入：缩小空闲读超时上限以快速验证挂起连接的快速失败路径 */
     void setIdleCapSeconds(long secs) {
         this.idleCapSeconds = secs > 0 ? secs : DEFAULT_IDLE_CAP_SECONDS;
@@ -128,6 +142,11 @@ public class RawSseStreamingChatModel {
      * 发起流式生成（异步，事件经 listener 回调）。toolSpecs 为 null/空时不携带 tools 参数
      */
     public void generate(List<ChatMessage> messages, List<ToolSpecification> toolSpecs, Listener listener) {
+        generateInternal(messages, toolSpecs, listener, true);
+    }
+
+    private void generateInternal(List<ChatMessage> messages, List<ToolSpecification> toolSpecs,
+                                  Listener listener, boolean allowAuthRetry) {
         final Listener sink = listener;
         try {
             String baseUrl = provider.getBaseUrl(purpose);
@@ -152,14 +171,17 @@ public class RawSseStreamingChatModel {
                     // 全调用上限：流式整体时长受控（同 AGENT 用途超时口径）
                     .callTimeout(Duration.ofSeconds(timeoutSecs))
                     .build());
-            String body = buildRequestBody(modelName, messages, toolSpecs);
+            // 计费载体快照（2026-12-23，BILLING-PLAN §4.0）：body.user + 出站附加头（未提供＝旧行为）
+            ModelCallContext callCtx = ModelCallContexts.current();
+            String billingUser = ModelRequestHeaders.billingUserOf(callCtx);
+            String body = buildRequestBody(modelName, messages, toolSpecs, billingUser);
             String url = trimEnd(baseUrl, '/') + "/chat/completions";
-            Request request = new Request.Builder()
+            Request.Builder rb = new Request.Builder()
                     .url(url)
                     .header("Authorization", "Bearer " + apiKey)
-                    .header("Accept", "text/event-stream")
-                    .post(RequestBody.create(body, JSON_TYPE))
-                    .build();
+                    .header("Accept", "text/event-stream");
+            ModelRequestHeaders.apply(rb, callCtx);
+            Request request = rb.post(RequestBody.create(body, JSON_TYPE)).build();
             streamClient.newCall(request).enqueue(new Callback() {
                 @Override
                 public void onFailure(Call call, java.io.IOException e) {
@@ -169,6 +191,17 @@ public class RawSseStreamingChatModel {
                 @Override
                 public void onResponse(Call call, okhttp3.Response response) {
                     try (okhttp3.Response resp = response) {
+                        if (resp.code() == 401 && allowAuthRetry) {
+                            String errBody = resp.body() == null ? "" : resp.body().string();
+                            String fresh = refreshOn401(apiKey);
+                            if (fresh != null) {
+                                generateInternal(messages, toolSpecs, sink, false);
+                                return;
+                            }
+                            sink.onError(new RuntimeException("LLM 网关返回异常响应: HTTP 401 · "
+                                    + brief(errBody, 500)));
+                            return;
+                        }
                         handleResponse(resp, sink, usageScope);
                     } catch (Exception e) {
                         sink.onError(toError(e));
@@ -347,8 +380,17 @@ public class RawSseStreamingChatModel {
      *  包级可见供同包测试直验请求体字段（thinking_budget 携带/缺省两态） */
     String buildRequestBody(String modelName, List<ChatMessage> messages,
             List<ToolSpecification> toolSpecs) throws Exception {
+        return buildRequestBody(modelName, messages, toolSpecs, null);
+    }
+
+    /** 请求体组装重载（带计费对象 billingUser → 顶层 user 字段；null/空白＝不携带） */
+    String buildRequestBody(String modelName, List<ChatMessage> messages,
+            List<ToolSpecification> toolSpecs, String billingUser) throws Exception {
         ObjectNode root = om.createObjectNode();
         root.put("model", modelName);
+        if (billingUser != null && !billingUser.trim().isEmpty()) {
+            root.put("user", billingUser.trim());
+        }
         root.put("stream", true);
         if (thinkingBudget != null && thinkingBudget > 0) {
             root.put("thinking_budget", thinkingBudget);
