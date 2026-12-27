@@ -207,7 +207,8 @@ public class LogFilter extends OncePerRequestFilter {
     }
 
     public static boolean isJsonResponse(HttpServletResponse response) {
-        return response.getContentType().contains("json");
+        String contentType = response.getContentType();
+        return contentType != null && contentType.toLowerCase(java.util.Locale.ROOT).contains("json");
     }
 
     public static String extractResultPayload(MultiReadHttpServletResponse response) {
