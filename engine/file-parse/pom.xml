@@ -61,6 +61,16 @@
             <artifactId>jbig2-imageio</artifactId>
             <version>3.0.4</version>
         </dependency>
+        <!-- JP2(JPEG2000) 解码插件（2026-12-28 prod 实测，巡检台账 #134）：PDFBox 2.0.31 默认不带
+             JP2 解码器，含 JP2 图的扫描 PDF 页图缺图（同 jbig2 位点，PDFStreamEngine 只记 ERROR
+             继续画空白）。与 jbig2-imageio 同款直依声明（本模块保留 PageImageRenderer 的
+             PDFRenderer 渲染腿）；1.4.0 为中央仓最新线；JJ2000 许可证允许商用、要求随附文档
+             保留声明，内部部署不对外分发风险低 -->
+        <dependency>
+            <groupId>com.github.jai-imageio</groupId>
+            <artifactId>jai-imageio-jpeg2000</artifactId>
+            <version>1.4.0</version>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>

@@ -65,6 +65,16 @@
             <artifactId>jbig2-imageio</artifactId>
             <version>3.0.4</version>
         </dependency>
+        <!-- JP2(JPEG2000) 解码插件（2026-12-28 prod 实测，巡检台账 #134）：PDFBox 2.0.31 默认不带
+             JP2 解码器，PdfTextExtractor 扫描页转图分支遇 JP2 图报 Cannot read JPEG2000 image
+             （JAI Image I/O Tools are not installed）并丢页＝视觉 OCR 拿白页。与 jbig2 同款位点；
+             1.4.0 为中央仓最新线。JJ2000 许可证：允许商用、要求随附文档保留对 JJ2000 的声明
+             （非 OSI 标准许可证）——内部部署不对外分发风险低，对外交付物需在文档带一条声明 -->
+        <dependency>
+            <groupId>com.github.jai-imageio</groupId>
+            <artifactId>jai-imageio-jpeg2000</artifactId>
+            <version>1.4.0</version>
+        </dependency>
         <!-- 内置腿：HTML 转 Markdown -->
         <dependency>
             <groupId>org.jsoup</groupId>
