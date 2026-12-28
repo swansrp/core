@@ -348,11 +348,11 @@ public class MybatisAsyncTaskRepository implements AsyncTaskRepository {
     }
 
     @Override
-    public boolean clearExternal(Long id, String owner) {
+    public boolean clearExternalId(Long id, String owner) {
         LambdaUpdateWrapper<SaAsyncTask> where = ownedRunning(id, owner);
+        // 保留 external_snapshot：解析流程的快照同时是跨阶段载体（anchorSha/anchorKey）
         where.set(SaAsyncTask::getExternalId, null)
-                .set(SaAsyncTask::getExternalStatus, null)
-                .set(SaAsyncTask::getExternalSnapshot, null);
+                .set(SaAsyncTask::getExternalStatus, null);
         return taskService.update(new SaAsyncTask(), where);
     }
 

@@ -99,6 +99,11 @@ public class MineruLocalClientTest {
         MineruTaskStatus canceled = client.poll("t6");
         Assert.assertEquals("canceled 归一 FAILED", MineruTaskStatus.FAILED, canceled.getStatus());
         Assert.assertEquals("canceled-msg", canceled.getErrorMessage());
+        MineruTaskStatus fileFailed = client.poll("t9");
+        Assert.assertEquals("files[].status=failed 顶层 failed 归一 FAILED",
+                MineruTaskStatus.FAILED, fileFailed.getStatus());
+        Assert.assertEquals("V1 Router 单文件失败原因在 files[].error.message",
+                "Unsupported file type: 核验.json", fileFailed.getErrorMessage());
         Assert.assertEquals("partial 归一 COMPLETED（缺 md 在取件时暴露）",
                 MineruTaskStatus.COMPLETED, client.poll("t8").getStatus());
     }
@@ -217,6 +222,11 @@ public class MineruLocalClientTest {
             case "t8":
                 return "{\"task_id\":\"t8\",\"status\":\"partial\",\"files\":[{\"file_id\":\"f8\","
                         + "\"status\":\"failed\"}]}";
+            case "t9":
+                return "{\"task_id\":\"t9\",\"status\":\"failed\",\"progress\":{\"completed\":0,\"failed\":1,"
+                        + "\"total\":1},\"files\":[{\"file_id\":\"f9\",\"file_name\":\"核验.json\","
+                        + "\"status\":\"failed\",\"bytes\":242,\"error\":{\"code\":\"parse_failed\","
+                        + "\"message\":\"Unsupported file type: 核验.json\"}}]}";
             default:
                 return "{}";
         }

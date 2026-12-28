@@ -18,8 +18,9 @@ import java.util.List;
  *   <li><b>归一口径</b>：{@link Progress#getStatus()} 只出
  *       {@link #STATUS_PENDING}/{@link #STATUS_RUNNING}/{@link #STATUS_COMPLETED}/
  *       {@link #STATUS_FAILED} 四值——实现把自家状态机映射进来，编排层不认识任何引擎词；</li>
- *   <li><b>失败如实抛</b>：提交/轮询/取件的临时故障原样抛RuntimeException 交调用方重试预算，
- *       别吞错别兜底（与同步腿同一纪律）。</li>
+ *   <li><b>失败如实抛</b>：提交/轮询/取件的故障原样抛 RuntimeException（别吞错别兜底；与同步腿
+ *       同一纪律）——编排层 {@code ParseEngineFlow} 捕获后清外部任务号（保留快照锚）并
+ *       当次回落内置直读（2026-12-28 拍板：先给外部引擎，失败走兜底）。</li>
  * </ul>
  * 依赖方向：实现模块（tool/mineru 等）→ 本口；本模块不反向依赖编排层（腿→口，无环）。
  *

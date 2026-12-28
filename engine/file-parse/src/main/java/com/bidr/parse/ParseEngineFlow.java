@@ -66,10 +66,11 @@ import java.util.Set;
  * 派生产物）。裁剪先跑、全集后跑同 sha 时缺的产物补产，反之裁剪任务断点秒级命中——
  * 双向安全靠「键形不动＋只增不删」。</p>
  *
- * <p><b>三态转录</b>：直通件（md/txt/zip 连带包，D-5 引擎文件语义）→ 直通腿；
- * 异步腿在装且配置就绪 → 提交外部引擎、轮询走 {@code pending(退避)}（不占线程不占租约，
+ * <p><b>转录策略</b>：直通件（md/txt/zip 连带包，D-5 引擎文件语义）→ 直通腿；
+ * 其余件异步腿在装且配置就绪 → 先提交外部引擎、轮询走 {@code pending(退避)}（不占线程不占租约，
  * 等待预算 {@code engine.parse.mineru-max-wait-ms} 3600 档与同步门面 300 档分立）；
- * 都没有 → 内置直读（{@code DocumentProcessor}，{@code skipEnhancedTranscribe=true}——
+ * 外部腿失败（不支持/FAILED/超预算/网络/取件）→ 清外部任务号（保快照锚）当次回落内置直读；
+ * 异步腿未配置 → 直接内置直读（{@code DocumentProcessor}，{@code skipEnhancedTranscribe=true}——
  * 异步腿已先咨询过，同一条腿别在门面里同步再打一遍）。🔴 阶段不可裁（R-10）：
  * 空 config 不开关，空转是缺省态。</p>
  *
@@ -313,7 +314,17 @@ public class ParseEngineFlow {
         if (leg == null || !leg.hasLeg()) {
             return builtin(task, scope, request, state, anchorSha, anchorKey);
         }
-        return external(task, scope, request, state, anchorSha, anchorKey, leg);
+        try {
+            return external(task, scope, request, state, anchorSha, anchorKey, leg);
+        } catch (RuntimeException e) {
+            // 2026-12-28 用户拍板：所有非直通件先送外部引擎，失败（不支持/等待超预算/网络/取件）
+            // 不再抛给重试预算转 DEAD，而是清任务号（保留快照锚）后回落内置直读。
+            String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            log.warn("外部解析失败，回落内置直读: task={} bizRef={} leg={} 文件={} 原因: {}",
+                    task.getId(), task.getBizRef(), leg.legName(), request.fileName, reason);
+            scope.releaseExternal();
+            return builtin(task, scope, request, state, anchorSha, anchorKey);
+        }
     }
 
     /** 内置直读腿（三态之一）：异步腿缺席＝内置不抛（"未配置解析引擎"的抛错腿不进引擎） */
@@ -349,8 +360,9 @@ public class ParseEngineFlow {
 
     /**
      * 外部引擎异步腿：submit → poll → fetch。提交即返回（快照记腿/路线/提交时刻），
-     * 轮询走 pending 退避；等待超预算／引擎报失败＝清外部单再抛（A8：不清就还在轮询
-     * 那张已失效的单，「重提交新单」永远不会发生）。
+     * 轮询走 pending 退避；等待超预算／引擎报失败／取件失败＝抛出给 {@link #transcribe}
+     * 统一「清外部任务号（保快照）→ 回落内置直读」（2026-12-28 拍板：先给外部引擎，
+     * 失败走兜底；不再让不支持/失败的件耗尽重试预算转 DEAD）。
      */
     private StageOutcome external(SaAsyncTask task, AsyncStageScope scope, ParseRequest request,
             Map<String, Object> state, String anchorSha, String anchorKey, AsyncTranscribeLeg leg) {
@@ -372,7 +384,7 @@ public class ParseEngineFlow {
         }
         String subRoute = StringUtils.hasText(text(state, "subRoute")) ? text(state, "subRoute")
                 : text(state, "leg");
-        assertWithinWaitBudget(task, scope, leg.legName(), subRoute, state);
+        assertWithinWaitBudget(task, leg.legName(), subRoute, state);
         AsyncTranscribeLeg.Progress progress = leg.poll(subRoute, externalId);
         Map<String, Object> patch = new LinkedHashMap<>();
         patch.put("status", progress.getStatus());
@@ -384,9 +396,7 @@ public class ParseEngineFlow {
         }
         mergeSnapshot(task, scope, progress.getStatus(), patch);
         if (AsyncTranscribeLeg.STATUS_FAILED.equals(progress.getStatus())) {
-            // 🔴 A8：重提交口先清外部单再抛——自动重试的下一轮若还留着 external_id，会去轮询
-            // 那张已失效的单，「重提交新单」永远不发生
-            scope.releaseExternal();
+            // 抛给 transcribe 统一回落内置直读（清任务号归 catch，快照保锚）
             throw new IllegalStateException("解析失败: " + progress.getErrorMessage());
         }
         if (!AsyncTranscribeLeg.STATUS_COMPLETED.equals(progress.getStatus())) {
@@ -581,11 +591,10 @@ public class ParseEngineFlow {
     // ==================== 等待预算（判据⑧：3600 档） ====================
 
     /**
-     * 超预算＝可重试失败，重提交新单。🔴 A8：抛之前先 {@code releaseExternal()}——
-     * external_id／快照不清，重试的下一轮还在轮询那张已等超时的单
-     * （同一个 externalId 再等 3600s＝预算形同虚设）。
+     * 超预算＝抛出，由 transcribe 统一清任务号并回落内置直读（否则同一个 externalId
+     * 会一直等满 3600s＝预算形同虚设）。
      */
-    private void assertWithinWaitBudget(SaAsyncTask task, AsyncStageScope scope, String legName,
+    private void assertWithinWaitBudget(SaAsyncTask task, String legName,
             String subRoute, Map<String, Object> state) {
         Long since = longOf(state, "since");
         if (since == null) {
@@ -593,7 +602,6 @@ public class ParseEngineFlow {
         }
         long elapsed = System.currentTimeMillis() - since;
         if (elapsed > mineruMaxWaitMs) {
-            scope.releaseExternal();
             throw new IllegalStateException("解析引擎等待超预算（" + (mineruMaxWaitMs / 1000) + "s 档）: leg="
                     + legName + " route=" + subRoute + " externalId=" + task.getExternalId()
                     + " 已等 " + (elapsed / 1000) + "s");

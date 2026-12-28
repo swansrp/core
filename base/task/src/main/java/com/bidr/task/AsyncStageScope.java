@@ -42,11 +42,15 @@ public final class AsyncStageScope {
     }
 
     /**
-     * 清外部观测（M16 修复轮 A8）：<b>要重提交新外部单的抛出点先清再抛</b>——
+     * 清外部任务号（M16 修复轮 A8）：<b>要重提交新外部单的抛出点先清再抛</b>——
      * 引擎报 FAILED、等待超预算这两类失败会走自动重试，external_id 留着的话下一轮仍去轮询
      * 那张已失效的单，「重提交新单」永远不会发生。清完重试会走 submit 分支。
+     *
+     * <p>🔴 只清 external_id/external_status，<b>保留 external_snapshot</b>：解析流程的快照
+     * 同时是跨阶段载体（anchorSha/anchorKey/sourceSha），整列清空会让下一轮 TRANSCRIBE
+     * 缺锚直接 DEAD（2026-12-28 prod 实证）。</p>
      */
     public void releaseExternal() {
-        taskService.clearExternal(task);
+        taskService.clearExternalId(task);
     }
 }

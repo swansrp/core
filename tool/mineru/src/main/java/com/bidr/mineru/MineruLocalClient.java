@@ -29,7 +29,8 @@ import java.net.Proxy;
  *   <li>上传目标/请求头<b>原样用回执</b>（{@code files[0].upload.url/headers}），默认
  *       {@code Content-Type: application/octet-stream}；</li>
  *   <li>轮询 status 词表＝waiting-file/pending/running/completed/partial/failed/canceled，
- *       failed/canceled 的原因在 {@code error.message}；{@code partial} 按可继续取件处理
+ *       failed/canceled 的原因在 {@code files[].error.message}（兼容顶层 {@code error.message}）；
+ *       {@code partial} 按可继续取件处理
  *       （单文件场景缺 md 会在取件阶段暴露）；</li>
  *   <li>结果 zip 条目含 {@code markdown.md}、{@code *_content_list_v2.json}、中间 json、images/，
  *       解码口径见 {@link MineruArtifactCodec}；</li>
@@ -130,7 +131,7 @@ public class MineruLocalClient {
             case "failed":
             case "canceled":
                 status.setStatus(MineruTaskStatus.FAILED);
-                status.setErrorMessage(resp.path("error").path("message").asText(""));
+                status.setErrorMessage(errorMessageOf(resp));
                 break;
             case "waiting-file":
             case "pending":
@@ -142,6 +143,24 @@ public class MineruLocalClient {
         String tier = resp.path("files").path(0).path("parse").path("tier").asText("");
         status.setPhase(StringUtils.hasText(tier) ? tier : raw);
         return status;
+    }
+
+    /**
+     * failed/canceled 原因：V1 Router 单文件失败把原因放在 {@code files[].error.message}
+     * （顶层只有 status/progress，无 error 字段）；顶层 error.message 保留兼容。
+     */
+    private static String errorMessageOf(JsonNode resp) {
+        String top = resp.path("error").path("message").asText("");
+        if (StringUtils.hasText(top)) {
+            return top;
+        }
+        for (JsonNode file : resp.path("files")) {
+            String message = file.path("error").path("message").asText("");
+            if (StringUtils.hasText(message)) {
+                return message;
+            }
+        }
+        return "";
     }
 
     /** 取结果 zip 并归一（markdown/content_list/图片） */

@@ -419,17 +419,17 @@ public class AsyncTaskService {
     }
 
     /**
-     * 清外部观测（阶段作用域口；M16 修复轮 A8）：失败要重提交新外部单前调用——
-     * 不清的话自动重试仍会轮询那张已失效的单，「重提交新单」永远不会发生。
+     * 清外部任务号（阶段作用域口；M16 修复轮 A8）：失败要重提交新外部单前调用——
+     * 只清 external_id/external_status，<b>保留 external_snapshot</b>（解析流程的跨阶段载体，
+     * 整列清掉重试会缺锚）；不清任务号则自动重试仍会轮询那张已失效的单。
      */
-    public void clearExternal(SaAsyncTask task) {
-        if (!repository.clearExternal(task.getId(), task.getOwner())) {
-            warnLostOwnership(task, "clear-external");
+    public void clearExternalId(SaAsyncTask task) {
+        if (!repository.clearExternalId(task.getId(), task.getOwner())) {
+            warnLostOwnership(task, "clear-external-id");
             return;
         }
         task.setExternalId(null);
         task.setExternalStatus(null);
-        task.setExternalSnapshot(null);
     }
 
     /**

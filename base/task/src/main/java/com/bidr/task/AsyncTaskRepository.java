@@ -12,7 +12,7 @@ import java.util.Map;
  * 的全部表操作收到一处，多实例条件 UPDATE 语义（抢占当锁）也定死在这里。
  *
  * <p><b>执行侧写口的所有权谓词（M16 修复轮 A3）</b>：{@code updateStage/updatePending/
- * updateTerminal/updateFailed/updateExternal/claimExternal/clearExternal} 一律带
+ * updateTerminal/updateFailed/updateExternal/claimExternal/clearExternalId} 一律带
  * {@code owner = ? AND status = 'RUNNING'}——阶段体只能写回自己仍持有着的行。租约过期被
  * 回收后迟到的写会更新 0 行、返回 {@code false}，调用方据此「不写内存行、不通知观察者」，
  * 避免把已回收的行写成 {@code RUNNING + owner/lease 全空} 的永久僵尸（三条扫描全漏），
@@ -141,10 +141,11 @@ public interface AsyncTaskRepository {
     boolean sealExternal(Long id, String externalStatus);
 
     /**
-     * 清外部观测（执行侧写口，owner＋RUNNING 谓词）：external_id/status/snapshot 三列置空——
-     * 阶段失败要重提交新外部单前必须清，否则自动重试还在轮询那张已失效的单。
+     * 清外部任务号（执行侧写口，owner＋RUNNING 谓词）：external_id/external_status 两列置空，
+     * <b>保留 external_snapshot</b>（跨阶段状态载体，不能被连带清掉）——阶段失败要重提交
+     * 新外部单前必须清任务号，否则自动重试还在轮询那张已失效的单。
      */
-    boolean clearExternal(Long id, String owner);
+    boolean clearExternalId(Long id, String owner);
 
     /** 物理删除一条任务行（受理侧清理口，按类型＋幂等键；幂等，返回删除行数） */
     int deleteByBizKey(String taskType, String bizRef);

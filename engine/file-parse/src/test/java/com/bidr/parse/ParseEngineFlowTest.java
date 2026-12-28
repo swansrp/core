@@ -84,7 +84,7 @@ class ParseEngineFlowTest {
         stubScopeMirror();
     }
 
-    /** scope 写穿用的假底盘（ParseFlowTest 同款）：writeExternal/clearExternal 镜像进内存行 */
+    /** scope 写穿用的假底盘（ParseFlowTest 同款）：writeExternal/clearExternalId 镜像进内存行 */
     private void stubScopeMirror() {
         doAnswer(inv -> {
             SaAsyncTask t = inv.getArgument(0);
@@ -104,11 +104,11 @@ class ParseEngineFlowTest {
         }).when(asyncTaskService).writeExternal(any(), any(), any(), any());
         doAnswer(inv -> {
             SaAsyncTask t = inv.getArgument(0);
+            // 只清任务号，快照保留（跨阶段载体：anchorSha/anchorKey/sourceSha）
             t.setExternalId(null);
             t.setExternalStatus(null);
-            t.setExternalSnapshot(null);
             return null;
-        }).when(asyncTaskService).clearExternal(any());
+        }).when(asyncTaskService).clearExternalId(any());
     }
 
     private ParseEngineFlow flowWithLeg(AsyncTranscribeLeg leg) {
@@ -319,7 +319,7 @@ class ParseEngineFlowTest {
     // ==================== 伪异步腿（submit/poll/fetch 三拍） ====================
 
     @Test
-    void externalLegSubmitsThenPollsThenFetches() {
+    void externalLegSubmitsThenPollsThenFetches() throws Exception {
         FakeAsyncLeg leg = new FakeAsyncLeg();
         flow = flowWithLeg(leg);
         byte[] pdf = "%PDF-1.4 fake".getBytes(StandardCharsets.UTF_8);
@@ -354,7 +354,11 @@ class ParseEngineFlowTest {
         assertEquals("parsed/" + sha + "/v1.md", text(snapshot, "markdownKey"));
         assertEquals("pagemap/" + sha + "/v1.json", text(snapshot, "pageMapKey"));
 
-        // 等待超预算：清外部单再抛（A8）
+        // 等待超预算：清任务号（保快照锚）后回落内置直读（2026-12-28 拍板：外部失败走兜底）
+        when(documentProcessor.process(any(), anyString(), any(), anyBoolean()))
+                .thenReturn(new com.bidr.document.DocumentArtifact("# 兜底正文",
+                        com.bidr.document.RouteTrace.builder()
+                                .transcribeLeg(com.bidr.document.RouteTrace.BUILTIN).build()));
         task("TRANSCRIBE", "ext-1", "{\"sourceKey\":\"" + pdfKey + "\",\"fileName\":\"doc.pdf\",\"variant\":1}");
         currentTask.setExternalSnapshot("{\"subRoute\":\"cloud\",\"since\":1,\"sourceSha\":\"" + sha
                 + "\",\"anchorSha\":\"" + sha + "\",\"anchorKey\":\"" + pdfKey + "\"}");
@@ -367,14 +371,54 @@ class ParseEngineFlowTest {
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
-        assertThrows(IllegalStateException.class, () -> tightFlow.transcribe(currentTask, scope()));
-        assertNull(currentTask.getExternalId(), "超预算抛之前必须清外部单（A8：否则重试仍轮询那张单）");
+        StageOutcome fallback = tightFlow.transcribe(currentTask, scope());
+        assertEquals(StageOutcome.Kind.ADVANCE, fallback.getKind(), "超预算回落内置直读成功");
+        assertNull(currentTask.getExternalId(), "回落前必须清外部单（A8：否则重试仍轮询那张单）");
+        Map<String, Object> keptSnapshot = snapshotOfCurrent();
+        assertEquals(sha, text(keptSnapshot, "anchorSha"), "清外部单不得清掉锚 sha（兜底产物要回写）");
+        assertEquals(pdfKey, text(keptSnapshot, "anchorKey"), "清外部单不得清掉锚 key");
+        assertEquals(ParseEngineFlow.ROUTE_BUILTIN, text(keptSnapshot, "route"), "回落内置直读路线");
+    }
+
+    /** 外部引擎报 FAILED：清任务号保快照锚，直接回落内置直读（2026-12-28 拍板：先给 MinerU，失败走兜底） */
+    @Test
+    void externalLegFailureFallsBackToBuiltin() throws Exception {
+        FakeAsyncLeg leg = new FakeAsyncLeg();
+        flow = flowWithLeg(leg);
+        byte[] json = "{\"k\":\"v\"}".getBytes(StandardCharsets.UTF_8);
+        String sha = com.bidr.blob.Digests.sha256Hex(json);
+        String key = "raw/" + sha + ".json";
+        task("INTAKE", null, "{\"sourceKey\":\"" + key + "\",\"fileName\":\"核验.json\",\"variant\":1}");
+        when(storage.get(key)).thenReturn(json);
+        when(storage.get(BlobStore.parsedMarkdownKey(sha, 1))).thenReturn(null);
+        com.bidr.document.RouteTrace trace = com.bidr.document.RouteTrace.builder()
+                .transcribeLeg(com.bidr.document.RouteTrace.BUILTIN).build();
+        when(documentProcessor.process(any(), anyString(), any(), anyBoolean()))
+                .thenReturn(new com.bidr.document.DocumentArtifact("{\"k\":\"v\"}", trace));
+
+        flow.intake(currentTask, scope());
+        flow.transcribe(currentTask, scope());
+        assertEquals("ext-1", currentTask.getExternalId(), "所有非直通件先送外部引擎（不按扩展名拦）");
+
+        leg.pollStatus = "FAILED";
+        StageOutcome fallback = flow.transcribe(currentTask, scope());
+        assertEquals(StageOutcome.Kind.ADVANCE, fallback.getKind(), "外部失败不抛，直接回落内置");
+        assertNull(currentTask.getExternalId(), "回落前清 external_id（快照锚保留）");
+        Map<String, Object> snapshot = snapshotOfCurrent();
+        assertEquals(sha, text(snapshot, "anchorSha"), "清外部单不得清掉快照锚 sha");
+        assertEquals(key, text(snapshot, "anchorKey"), "清外部单不得清掉快照锚 key");
+        assertEquals(ParseEngineFlow.ROUTE_BUILTIN, text(snapshot, "route"), "回落内置直读路线");
+        assertEquals(1, leg.submits, "外部失败后本次直接兜底，不再重提交外部单");
+        verify(documentProcessor).process(any(), eq("核验.json"), any(), anyBoolean());
+        verify(storage, atLeastOnce()).put(eq("parsed/" + sha + "/v1.md"), any(), anyString());
     }
 
     /** 伪异步腿：提交记 cloud 路线，轮询返回可切换状态，产物给最小 md＋content_list */
     private static final class FakeAsyncLeg implements AsyncTranscribeLeg {
 
         private String pollStatus = "RUNNING";
+
+        private int submits;
 
         @Override
         public String legName() {
@@ -388,7 +432,8 @@ class ParseEngineFlowTest {
 
         @Override
         public Submission submit(byte[] content, String filename, boolean extractImages) {
-            return new Submission("cloud", "ext-1", System.currentTimeMillis());
+            submits++;
+            return new Submission("cloud", "ext-" + submits, System.currentTimeMillis());
         }
 
         @Override

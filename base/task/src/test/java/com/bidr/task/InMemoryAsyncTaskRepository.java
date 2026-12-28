@@ -393,16 +393,15 @@ public class InMemoryAsyncTaskRepository implements AsyncTaskRepository {
     }
 
     @Override
-    public boolean clearExternal(Long id, String owner) {
+    public boolean clearExternalId(Long id, String owner) {
         SaAsyncTask row = ownedRow(id, owner);
         if (row == null) {
-            events.add("clear-external-rejected:" + id);
+            events.add("clear-external-id-rejected:" + id);
             return false;
         }
         row.setExternalId(null);
         row.setExternalStatus(null);
-        row.setExternalSnapshot(null);
-        events.add("clear-external:" + id);
+        events.add("clear-external-id:" + id);
         return true;
     }
 

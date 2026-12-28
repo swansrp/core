@@ -24,7 +24,8 @@ public class ParseEngineProperties {
     private String transcriber = "";
 
     /**
-     * 外部解析引擎等待预算（毫秒，缺省 3600 档）：超预算＝可重试失败、重提交新单。
+     * 外部解析引擎等待预算（毫秒，缺省 3600 档）：超预算＝抛出给编排层清任务号并当次回落
+     * 内置直读（2026-12-28 起不再重提交新单/耗尽重试预算）。
      * 与同步门面 {@code tool.document.*} 的 300 档两档分立（判据⑧）。
      */
     private long mineruMaxWaitMs = 3_600_000L;
