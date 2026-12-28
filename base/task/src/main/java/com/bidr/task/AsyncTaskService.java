@@ -89,12 +89,32 @@ public class AsyncTaskService {
      * @return 任务句柄（含 id 与状态；永远不含业务产物）
      */
     public SaAsyncTask submit(String taskType, String bizRef, String payload, String operator) {
+        return doSubmit(taskType, bizRef, payload, operator, true);
+    }
+
+    /**
+     * 免排队闸门提交（主链收口自动派生的旁路任务专用）：与 {@link #submit} 同幂等/同唤醒，
+     * 唯一差别是不查 {@code base.task.max-queue-ahead} 提交闸门。
+     *
+     * <p>🔴 为什么要有这条口（2026-12-28 prod 实证）：解析完成自动派发 KG_SYNC 的派发器只能吞异常
+     * 保主链——闸门以「同类型 claimable 数」为口径，KG 同步任务天然是分钟级长驻，稍一积压排队数就
+     * 超阈（prod 配 4），后续十几个文件的图谱同步被静默拒收、连任务行都没有，永远补不回来。
+     * 自动派发的排队行只是轻量待办（按序慢慢跑），多排队远好过丢文件；需要背压的是用户主动提交口，
+     * 那条仍走 {@link #submit} 受闸门约束。</p>
+     */
+    public SaAsyncTask submitUngated(String taskType, String bizRef, String payload, String operator) {
+        return doSubmit(taskType, bizRef, payload, operator, false);
+    }
+
+    private SaAsyncTask doSubmit(String taskType, String bizRef, String payload, String operator, boolean gated) {
         TaskFlowRegistry.FlowDef flow = registry.require(taskType);
         SaAsyncTask existed = repository.findByBizKey(taskType, bizRef);
         if (existed != null) {
             return existed;
         }
-        gate(taskType);
+        if (gated) {
+            gate(taskType);
+        }
         SaAsyncTask task = new SaAsyncTask();
         task.setTaskType(taskType);
         task.setBizRef(bizRef);

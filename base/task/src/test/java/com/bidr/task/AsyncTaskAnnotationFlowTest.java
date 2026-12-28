@@ -253,4 +253,22 @@ class AsyncTaskAnnotationFlowTest {
         SaAsyncTask handle = stack.service.submit(TestStack.ThreeStageFlow.TYPE, "ref-gate-ok", null, "E1");
         assertNotNull(handle.getId());
     }
+
+    /** 免闸门提交：同类型排队数超阈仍可落行（自动派发的旁路任务不许被闸门静默丢弃） */
+    @Test
+    @DisplayName("submitUngated：排队数超阈不拒收（幂等键同 submit）")
+    void ungatedSubmitBypassesQueueGate() {
+        TestStack gated = new TestStack(false, 1, new TestStack.ThreeStageFlow());
+        gated.service.submit(TestStack.ThreeStageFlow.TYPE, "ref-u1", null, "E1");
+        assertThatThrownBy(() -> gated.service.submit(TestStack.ThreeStageFlow.TYPE, "ref-u2", null, "E1"))
+                .isInstanceOf(NoticeException.class)
+                .hasMessageContaining("排队过多");
+
+        SaAsyncTask created = gated.service.submitUngated(TestStack.ThreeStageFlow.TYPE, "ref-u2", null, null);
+        assertNotNull(created.getId());
+        assertEquals("PENDING", created.getStatus());
+        // 幂等语义一致：同键再提交返回既有行、不新建
+        SaAsyncTask again = gated.service.submitUngated(TestStack.ThreeStageFlow.TYPE, "ref-u2", null, null);
+        assertEquals(created.getId(), again.getId());
+    }
 }

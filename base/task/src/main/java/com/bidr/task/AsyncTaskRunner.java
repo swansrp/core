@@ -28,6 +28,12 @@ import java.util.function.Supplier;
  * {@link #reapExpired} 回收重排（失联不是业务失败，不吃退避；超预算则 DEAD）。
  * 每轮每类型只推固定条数：跑批要能被「下一个 tick」打断，一条坏数据不该饿死其余任务。</p>
  *
+ * <p>🔴 <b>在途续跑与抢占名额分开计价（2026-12-28 修）</b>：旧形状 {@code claimBatch(BATCH - mine.size())}
+ * 会把「等外部引擎的长驻 pending 任务」算进抢占名额——在途 WAIT 任务 ≥5 且每轮都到期时抢占名额恒为 0，
+ * 新任务永远饿死（prod 实测 5 个 KG_SYNC 把 15 条 PENDING/FAILED 卡死）；同时 {@code ownedRunning}
+ * 旧上限＝BATCH 使在途超过 5 个时高 id 任务永远排不进当轮，租约到期被误判「实例失联」回收。
+ * 现形状：在途每轮最多推 {@code OWNED_BATCH} 个（按 next_run_at 最旧优先轮转），抢占每轮独立固定 BATCH 个。</p>
+ *
  * <p><b>唤醒信号</b>：{@link TaskWakeSignal} 收到类型即 drain 一轮（submit 后的加速器）；
  * 信号丢失由 {@code fixedDelay} 轮询兜底（fixedDelay 而非 fixedRate——避免上轮未跑完叠下一轮）。</p>
  *
@@ -38,8 +44,11 @@ public class AsyncTaskRunner {
 
     private static final Logger log = LoggerFactory.getLogger(AsyncTaskRunner.class);
 
-    /** 单轮单类型最多推进的阶段数（含续跑与抢占） */
+    /** 单轮单类型最多抢占的新任务数（唤醒即抢先跑；与在途续跑名额无关） */
     private static final int BATCH = 5;
+
+    /** 单轮单类型最多推进的在途任务数（续跑/退避轮询）；超过上限按 next_run_at 最旧优先轮转 */
+    private static final int OWNED_BATCH = 50;
 
     /** 补偿扫描单轮上限：一次不放太多回队列，避免坏数据把跑批喂满 */
     private static final int REAP_LIMIT = 50;
@@ -129,8 +138,10 @@ public class AsyncTaskRunner {
             return;
         }
         try {
-            List<SaAsyncTask> mine = ownedRunning(flow.getType(), owner, BATCH);
-            List<SaAsyncTask> fresh = claimBatch(flow.getType(), owner, BATCH - mine.size());
+            // 在途续跑与抢占名额解耦：长驻 pending(退避) 任务不再挤占新任务名额，且全部在途
+            // 每轮都会轮到（>OWNED_BATCH 时按 next_run_at 最旧优先轮转，保证租约不被误判失联）
+            List<SaAsyncTask> mine = ownedRunning(flow.getType(), owner, OWNED_BATCH);
+            List<SaAsyncTask> fresh = claimBatch(flow.getType(), owner, BATCH);
             for (SaAsyncTask task : mine) {
                 execute(flow, task);
             }

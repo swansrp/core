@@ -158,7 +158,7 @@ public class InMemoryAsyncTaskRepository implements AsyncTaskRepository {
     @Override
     public List<SaAsyncTask> ownedRunning(String taskType, String owner, int limit) {
         Date now = now();
-        List<SaAsyncTask> out = new ArrayList<>();
+        List<SaAsyncTask> due = new ArrayList<>();
         for (SaAsyncTask row : rows.values()) {
             if (!taskType.equals(row.getTaskType()) || !AsyncTaskStatus.RUNNING.name().equals(row.getStatus())
                     || !Objects.equals(owner, row.getOwner())
@@ -168,6 +168,28 @@ public class InMemoryAsyncTaskRepository implements AsyncTaskRepository {
             if (row.getNextRunAt() != null && row.getNextRunAt().after(now)) {
                 continue; // pending 退避未到：本实例下轮也不重跑
             }
+            due.add(row);
+        }
+        // 与 MyBatis 实现同口径：next_run_at ASC（NULL 最前）＋ id ASC，最旧到期优先轮转
+        due.sort((a, b) -> {
+            Date na = a.getNextRunAt();
+            Date nb = b.getNextRunAt();
+            if (na == null && nb != null) {
+                return -1;
+            }
+            if (na != null && nb == null) {
+                return 1;
+            }
+            if (na != null) {
+                int c = na.compareTo(nb);
+                if (c != 0) {
+                    return c;
+                }
+            }
+            return Long.compare(a.getId(), b.getId());
+        });
+        List<SaAsyncTask> out = new ArrayList<>();
+        for (SaAsyncTask row : due) {
             if (out.size() >= limit) {
                 break;
             }

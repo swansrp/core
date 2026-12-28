@@ -148,6 +148,9 @@ public class MybatisAsyncTaskRepository implements AsyncTaskRepository {
                 // pending 退避也在本实例名下：退避未到不重跑（三态 pending 的机器形态）
                 .and(w -> w.isNull(SaAsyncTask::getNextRunAt).or().le(SaAsyncTask::getNextRunAt, now))
                 .eq(SaAsyncTask::getValid, "1")
+                // 最旧到期优先轮转：本轮推过的任务（next_run_at 被 pending 推后）下一轮自动排后面，
+                // 在途数超单轮上限时保证每个任务都能轮到、不被租约回收误判失联（MySQL NULL 排最前）
+                .orderByAsc(SaAsyncTask::getNextRunAt)
                 .orderByAsc(SaAsyncTask::getId)
                 .last("limit " + limit)
                 .list();
