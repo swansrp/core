@@ -67,7 +67,8 @@ import java.util.Map;
  * 拉平落库由内核 IdentitySyncJob.onStartup 的 runOnce("startup") 承担，与本桥钩子无关。</p>
  *
  * <p><b>状态映射口径</b>：飞书 isActivated/isResigned/isExited 三布尔在原链收敛为单一布尔
- * （active＝已激活且非离职非退出，其余全量停用）。SPI UserRow.status 三值下本桥映射
+ * （status 缺席或已激活且非离职非退出＝在职，其余全量停用；status 缺席是 find_by_department
+ * 基础只读权限的常态，缺省视为在职）。SPI UserRow.status 三值下本桥映射
  * 在职→active、其余（未激活/离职/退出）→frozen——frozen 使内核落库腿置停用（selectActive
  * 建号链不捞起），与原链"离职不建号"的漏斗行为逐字等价；resigned 值本桥不产出（飞书侧的
  * 离职/退出在原链即无独立语义出口，SPI 的 resigned＝在职停用腿，与原链停用口径冲突，登记于棒5 报告）。</p>
@@ -290,11 +291,16 @@ public class FeishuIdentityBridge implements IdentityBridge {
      * 在职状态二值映射（SPI 字典收敛，见类注释状态映射口径）：
      * 原链 active＝已激活且非离职非退出（单一布尔，无三态出口）→ active；
      * 其余（未激活/离职/退出）→ frozen（内核落库腿置停用，保住"离职不建号"漏斗行为）
+     * <p>🔴 2026-12-14 回归修复：find_by_department 基础只读权限不返回 status 字段（SDK getStatus()
+     * 恒 null），原直连链对 null 缺省视为在职——本桥迁移时误收紧为 null→frozen，线上全组织被误标
+     * 停用且新人建号漏斗跳过（新员工飞书登录失败事故根因）。恢复原链口径：status 缺席、或
+     * is_activated 非显式 false 且非离职非退出 → active。</p>
      */
     private String resolveStatus(User user) {
-        boolean active = user.getStatus() != null && Boolean.TRUE.equals(user.getStatus().getIsActivated())
-                && !Boolean.TRUE.equals(user.getStatus().getIsResigned())
-                && !Boolean.TRUE.equals(user.getStatus().getIsExited());
+        boolean active = user.getStatus() == null
+                || (!Boolean.TRUE.equals(user.getStatus().getIsResigned())
+                && !Boolean.TRUE.equals(user.getStatus().getIsExited())
+                && !Boolean.FALSE.equals(user.getStatus().getIsActivated()));
         return active ? STATUS_ACTIVE : STATUS_FROZEN;
     }
 

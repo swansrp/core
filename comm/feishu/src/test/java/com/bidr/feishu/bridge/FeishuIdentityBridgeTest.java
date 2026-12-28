@@ -231,11 +231,28 @@ public class FeishuIdentityBridgeTest {
         resignedStatus.setIsExited(Boolean.FALSE);
         resigned.setStatus(resignedStatus);
 
+        // status 整体缺席＝find_by_department 基础只读权限常态（2026-12-14 线上事故：误判 frozen
+        // 致全组织停用、新人建号跳过）→ 必须判在职
+        User statusAbsent = new User();
+        statusAbsent.setUserId("wangwu");
+        statusAbsent.setOpenId("ou_3");
+        statusAbsent.setName("王五");
+
+        // is_activated 缺席（非显式 false）且非离职非退出 → 在职（原直连链口径）
+        User activatedUnknown = new User();
+        activatedUnknown.setUserId("zhaoliu");
+        activatedUnknown.setOpenId("ou_4");
+        activatedUnknown.setName("赵六");
+        UserStatus unknownActivatedStatus = new UserStatus();
+        unknownActivatedStatus.setIsResigned(Boolean.FALSE);
+        unknownActivatedStatus.setIsExited(Boolean.FALSE);
+        activatedUnknown.setStatus(unknownActivatedStatus);
+
         Mockito.when(feishuUserService.listByDepartments(Mockito.anyList()))
-                .thenReturn(java.util.Arrays.asList(active, resigned));
+                .thenReturn(java.util.Arrays.asList(active, resigned, statusAbsent, activatedUnknown));
 
         List<OrgSyncResult.UserRow> users = bridge.syncOrg().users;
-        assertEquals(2, users.size());
+        assertEquals(4, users.size());
 
         OrgSyncResult.UserRow activeRow = users.get(0);
         assertEquals("zhangsan", activeRow.externalId);
@@ -253,6 +270,10 @@ public class FeishuIdentityBridgeTest {
         assertEquals("ou_2", resignedRow.displayName);
         // 离职收敛 frozen（保住原链"离职不建号"漏斗行为，见桥类注释状态映射口径）
         assertEquals("frozen", resignedRow.status);
+
+        // 2026-12-14 回归钉：status 缺席不得判 frozen（线上全组织被误标停用的根因）
+        assertEquals("active", users.get(2).status);
+        assertEquals("active", users.get(3).status);
     }
 
     private static String extractParam(String url, String name) {
