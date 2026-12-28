@@ -57,6 +57,14 @@
             <artifactId>pdfbox</artifactId>
             <version>2.0.31</version>
         </dependency>
+        <!-- JBIG2 解码插件（2026-12-28 prod 实测）：PDFBox 2.0.31 默认不带 JBIG2 解码器，
+             PdfTextExtractor 扫描页转图分支遇 JBIG2 图报 Cannot read JBIG2 image 并丢页；
+             版本随 PDFBox 2.0.31 官方管理口径 3.0.4 -->
+        <dependency>
+            <groupId>org.apache.pdfbox</groupId>
+            <artifactId>jbig2-imageio</artifactId>
+            <version>3.0.4</version>
+        </dependency>
         <!-- 内置腿：HTML 转 Markdown -->
         <dependency>
             <groupId>org.jsoup</groupId>
