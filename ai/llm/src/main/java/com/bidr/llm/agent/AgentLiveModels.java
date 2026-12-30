@@ -93,6 +93,32 @@ public final class AgentLiveModels {
         };
     }
 
+    /**
+     * 会话当前生效模型（只读查询口径，status 端点用）：与 {@link #forSession} 的取值优先级一致——
+     * 模型覆盖控制键 ＞ 启动 payload 框架键 {@code modelName} ＞ 当前生效默认模型。
+     * 唯一请求值再过同一把白名单尺（未命中回落默认，不回落到次档 payload 键——与装配单值取值一致）。
+     * Provider 缺席（框架未接线/模块裁剪）时返回空串，与 {@code /web/api/agent/model} 口径一致，不做猜测。
+     *
+     * @param provider 模型配置提供者（可为 null）
+     * @param override 模型覆盖控制键值（可为 null/空白）
+     * @param payload  会话启动 payload 快照（可为 null）
+     * @return 生效模型名；无法解析时返回空串
+     */
+    public static String effectiveModelName(ModelConfigProvider provider, String override,
+                                           Map<String, Object> payload) {
+        if (provider == null) {
+            return "";
+        }
+        String requested = StringUtils.hasText(override) ? override.trim() : requestedModelName(payload);
+        if (requested != null) {
+            String allowed = resolveWhitelisted(provider, requested);
+            if (allowed != null) {
+                return allowed;
+            }
+        }
+        return currentModelName(provider);
+    }
+
     /** payload 里的框架键取值：String 且非空白才有效（去空白返回；其余类型/缺席＝未选返回 null） */
     public static String requestedModelName(Map<String, Object> payload) {
         if (payload == null) {

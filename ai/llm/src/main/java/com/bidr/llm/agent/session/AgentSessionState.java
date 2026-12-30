@@ -1,5 +1,6 @@
 package com.bidr.llm.agent.session;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.Data;
 
 import java.io.Serializable;
@@ -163,6 +164,15 @@ public class AgentSessionState implements Serializable {
      * pending 条目可一键确认或改口径重算，未登记为空列表）
      */
     private java.util.List<AgentConfirmation> confirmations = new java.util.ArrayList<>();
+
+    /**
+     * 当前生效模型（只读派生字段，仅 status 查询时填充，不参与状态写入/持久化）：
+     * 与 run 装配同序——模型覆盖控制键 ＞ payload 框架键 {@code modelName} ＞ 当前生效默认模型
+     * （白名单未命中回落默认）；供前端权威显示会话实际模型。其余响应（start/activeSessions）
+     * 不填本字段，{@code NON_NULL} 保证 JSON 不出该键（既有契约零变化）。
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String effectiveModel;
 
     public boolean isTerminal() {
         return FINISHED.equals(status) || FAILED.equals(status) || STOPPED.equals(status);

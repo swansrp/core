@@ -375,7 +375,9 @@ public class AgentSessionController {
     }
 
     /**
-     * 会话状态快照（含失联判定：非终态心跳超时改写 STOPPED）
+     * 会话状态快照（含失联判定：非终态心跳超时改写 STOPPED）。
+     * 只读派生字段 {@code effectiveModel}＝会话当前生效模型（override 控制键 ＞ payload.modelName
+     * ＞ 默认模型，与 run 装配同序；#168 供前端权威显示，含 PAUSED 仅控制键切换场景）
      */
     @ApiTrace(log = false)
     @GetMapping("/session/{sessionId}/status")

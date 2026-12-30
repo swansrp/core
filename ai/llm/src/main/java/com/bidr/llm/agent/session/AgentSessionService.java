@@ -13,6 +13,7 @@ import com.bidr.llm.agent.sandbox.AgentSandbox;
 import com.bidr.llm.provider.ModelConfigProvider;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -632,7 +633,9 @@ public class AgentSessionService {
         }
     }
 
-    /** 会话状态（查询侧失联判定：非终态且心跳超时改写 STOPPED；轮询即前端存活信号，刷新活跃时间） */
+    /** 会话状态（查询侧失联判定：非终态且心跳超时改写 STOPPED；轮询即前端存活信号，刷新活跃时间）。
+     *  响应带只读派生字段 {@code effectiveModel}（与 run 装配同序：模型覆盖控制键 ＞ payload.modelName ＞
+     *  默认模型，白名单未命中回落默认），不写状态快照，PAUSED 期间仅控制键有值也能返回生效模型。 */
     public AgentSessionState status(String sessionId) {
         AgentSessionState state = requireState(sessionId);
         if (!state.isTerminal()) {
@@ -641,7 +644,31 @@ public class AgentSessionService {
         }
         // 失联判定取"快照 heartbeat 与独立存活键"较大者：心跳线程只写轻键，不再回写状态快照
         convergeOrphanLost(state, true);
-        return state;
+        // 只读派生：会话实际生效模型（不落库、不改写入语义——run 装配/切换逻辑零改动）；
+        // 另起快照副本返回，避免就地改写存储对象（InMemory 实现按引用直存，直接 set 会污染持久对象）
+        AgentSessionState snapshot = new AgentSessionState();
+        BeanUtils.copyProperties(state, snapshot);
+        snapshot.setEffectiveModel(effectiveModel(snapshot));
+        return snapshot;
+    }
+
+    /**
+     * 会话当前生效模型（只读查询口径）：与 {@link AgentLiveModels#forSession} 装配同序——
+     * 模型覆盖控制键 ＞ 启动 payload 框架键 {@code modelName} ＞ 当前生效默认模型
+     * （请求值过同一把白名单尺，未命中回落默认）。
+     * 覆盖键读失败按无覆盖处理（查询展示不阻断）；Provider 缺席由 AgentLiveModels 回空串。
+     */
+    private String effectiveModel(AgentSessionState state) {
+        String override = null;
+        try {
+            override = store.readModelOverride(state.getSessionId());
+        } catch (Exception e) {
+            log.warn("会话模型覆盖键读取失败（有效模型按 payload/默认口径）, sessionId={}, error={}",
+                    state.getSessionId(), e.getMessage());
+        }
+        ModelConfigProvider provider = modelConfigProviderProvider == null
+                ? null : modelConfigProviderProvider.getIfAvailable();
+        return AgentLiveModels.effectiveModelName(provider, override, state.getPayload());
     }
 
     /**
