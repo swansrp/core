@@ -359,6 +359,10 @@ public class AgentSessionService {
                         sessionId);
             }
             Map<String, Object> firstPayload = mergePayload(deferred.payload(), payloadPatch);
+            // 首轮参数快照（终态续跑据此重建 run）：首轮补丁合并后的 payload 必须回写快照，
+            // 否则快照停留在 startPaused 建会话时的原始 payload（素材暂存链通常只有 scope、无 instruction），
+            // 终态续跑重建出的 payload 会缺键（#160：知识问答第 2 轮起报「会话缺少任务说明」）
+            deferred.state().setPayload(firstPayload);
             if (payloadPatch != null && !payloadPatch.isEmpty()) {
                 try {
                     deferred.state().setSubject(deferred.definition().sessionSubject(firstPayload));

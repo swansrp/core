@@ -8,8 +8,10 @@ import org.junit.Test;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.ObjectProvider;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -17,6 +19,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -182,6 +185,68 @@ public class AgentSessionStartPausedTest {
                 .anyMatch(e -> AgentEvent.RESUMED.equals(e.getType())));
     }
 
+    /**
+     * #160：startPaused 建会话时 payload 通常只有 scope（无 instruction），首轮指令在 resume
+     * payload 补丁里才给到——补丁合并后的首轮 payload 必须回写会话快照（终态续跑据此重建 run），
+     * 否则后续无补丁的终态续跑（如知识问答第 2 轮起）重建出的 payload 缺 instruction，
+     * prepare 抛 INK_PARAM「会话缺少任务说明」。
+     */
+    @Test
+    public void deferredResumePersistsMergedPayloadSnapshotForTerminalResume() throws Exception {
+        AgentSessionService service = service();
+
+        Map<String, Object> startPayload = new HashMap<>();
+        startPayload.put("qaScope", "all");
+        AgentSessionState state = service.start(AGENT_KEY, startPayload, "alice",
+                DetachPolicy.KEEP_RUNNING, true);
+        String id = state.getSessionId();
+        assertNull("建会话时快照尚无 instruction（素材暂存链形态）",
+                store.getState(id).getPayload().get("instruction"));
+
+        Map<String, Object> patch = new HashMap<>();
+        patch.put("instruction", "Q1 这个通知说明了什么内容？");
+        patch.put("qaScope", Collections.singletonList(7L));
+        patch.put("skillNames", Collections.singletonList("contract-review"));
+        service.resume(id, null, patch);
+
+        assertTrue("补丁 resume 后首轮应起跑", probe.started.await(3, TimeUnit.SECONDS));
+        probe.release.countDown();
+        waitStatus(id, AgentSessionState.FINISHED);
+
+        Map<String, Object> snapshot = store.getState(id).getPayload();
+        assertEquals("首轮补丁 instruction 必须回写快照", "Q1 这个通知说明了什么内容？",
+                snapshot.get("instruction"));
+        assertEquals("首轮补丁 scope 必须回写快照", Collections.singletonList(7L), snapshot.get("qaScope"));
+        assertEquals("首轮补丁 skill 必须回写快照", Collections.singletonList("contract-review"),
+                snapshot.get("skillNames"));
+
+        // 终态续跑：AgentPane 只发 guidance（无 payload 补丁），重建 run 的 payload 取快照
+        // （run 线程终态尾段异步释放防重闸，短暂重试与前端 resumeWithRetry 同口径）
+        long resumeDeadline = System.currentTimeMillis() + 3000;
+        while (true) {
+            try {
+                service.resume(id, "Q2 关于做好秋冬季安全生产工作的通知文档中记录了什么内容？");
+                break;
+            } catch (RuntimeException e) {
+                if (System.currentTimeMillis() >= resumeDeadline) {
+                    throw e;
+                }
+                Thread.sleep(20);
+            }
+        }
+
+        long deadline = System.currentTimeMillis() + 3000;
+        while (probe.calls.get() < 2 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertEquals("终态续跑应再起一个 run", 2, probe.calls.get());
+        Map<String, Object> secondPayload = probe.payloads.get(1);
+        assertEquals("终态续跑重建的 payload 不得再缺 instruction",
+                "Q1 这个通知说明了什么内容？", secondPayload.get("instruction"));
+        assertEquals("scope 补丁同样随快照续到下一轮", Collections.singletonList(7L),
+                secondPayload.get("qaScope"));
+    }
+
     /** 轮询等状态落定（run 线程收口异步；终态断言专用） */
     private void waitStatus(String sessionId, String expected) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 3000;
@@ -214,6 +279,9 @@ public class AgentSessionStartPausedTest {
         /** 执行体启动次数（终态续跑用例断言「又起了一个 run」） */
         private final java.util.concurrent.atomic.AtomicInteger calls =
                 new java.util.concurrent.atomic.AtomicInteger();
+        /** 每次 start 收到的 payload 快照（#160：deferred/终态续跑传参不变量断言） */
+        private final List<Map<String, Object>> payloads =
+                Collections.synchronizedList(new ArrayList<>());
         private final CountDownLatch release = new CountDownLatch(1);
 
         @Override
@@ -233,6 +301,7 @@ public class AgentSessionStartPausedTest {
 
         @Override
         public void start(AgentSessionContext ctx, Map<String, Object> payload) throws Exception {
+            payloads.add(payload == null ? new HashMap<>() : new HashMap<>(payload));
             calls.incrementAndGet();
             started.countDown();
             release.await(5, TimeUnit.SECONDS);
