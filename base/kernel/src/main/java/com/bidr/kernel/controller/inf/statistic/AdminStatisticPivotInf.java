@@ -1,10 +1,13 @@
 package com.bidr.kernel.controller.inf.statistic;
 
 import com.bidr.kernel.constant.err.ErrCodeSys;
+import com.bidr.kernel.utils.DbUtil;
 import com.bidr.kernel.utils.FuncUtil;
+import com.bidr.kernel.utils.ReflectionUtil;
 import com.bidr.kernel.validate.Validator;
 import com.bidr.kernel.vo.common.KeyValueResVO;
 import com.bidr.kernel.vo.portal.AdvancedQuery;
+import com.bidr.kernel.vo.portal.PortalQuerySqlRes;
 import com.bidr.kernel.vo.portal.Query;
 import com.bidr.kernel.vo.portal.SortVO;
 import com.bidr.kernel.vo.portal.statistic.AdvancedPivotReq;
@@ -15,6 +18,7 @@ import com.github.yulichang.wrapper.segments.SelectString;
 
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -108,6 +112,23 @@ public interface AdminStatisticPivotInf<ENTITY, VO> extends AdminStatisticBaseIn
      * @return 聚合后的平铺行数据 列别名为 ${父表头列标识}__${度量字段}
      */
     default List<Map<String, Object>> pivotByAdvancedReq(AdvancedPivotReq req) {
+        return getRepo().selectJoinMaps(buildPivotWrapper(req));
+    }
+
+    /**
+     * 拼装实体模式透视 SQL（不执行）：与运行态透视共用 {@link #buildPivotWrapper(AdvancedPivotReq)}
+     */
+    default PortalQuerySqlRes buildPivotSql(AdvancedPivotReq req) {
+        MPJLambdaWrapper<ENTITY> wrapper = buildPivotWrapper(req);
+        Class<?> mapperClass = ReflectionUtil.getSuperClassGenericType(getRepo().getClass(), 0);
+        PortalQuerySqlRes res = new PortalQuerySqlRes();
+        res.setDataMode("ENTITY");
+        res.setSql(DbUtil.getRealSql(mapperClass, "selectJoinList", wrapper));
+        res.setParameters(new LinkedHashMap<>());
+        return res;
+    }
+
+    default MPJLambdaWrapper<ENTITY> buildPivotWrapper(AdvancedPivotReq req) {
         // 先剥离排序: 避免被 Query 构造器带入 FROM 子查询(对聚合结果无效)
         List<SortVO> outerSort = req.getSortList();
         req.setSortList(null);
@@ -162,7 +183,7 @@ public interface AdminStatisticPivotInf<ENTITY, VO> extends AdminStatisticBaseIn
             }
             getRepo().parseSort(outerSort, sortAliasMap, wrapper);
         }
-        return getRepo().selectJoinMaps(wrapper);
+        return wrapper;
     }
 
     /**

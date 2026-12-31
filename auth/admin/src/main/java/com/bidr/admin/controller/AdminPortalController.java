@@ -3,12 +3,18 @@ package com.bidr.admin.controller;
 import com.bidr.admin.service.PortalConfigService;
 import com.bidr.admin.service.PortalService;
 import com.bidr.admin.vo.*;
+import com.bidr.authorization.annotation.auth.Auth;
+import com.bidr.authorization.annotation.auth.AuthAdmin;
 import com.bidr.kernel.config.response.Resp;
 import com.bidr.kernel.utils.HttpUtil;
 import com.bidr.kernel.utils.JsonUtil;
 import com.bidr.kernel.vo.common.IdOrderReqVO;
 import com.bidr.kernel.vo.common.IdReqVO;
 import com.bidr.kernel.vo.common.KeyValueResVO;
+import com.bidr.kernel.vo.portal.AdvancedQueryReq;
+import com.bidr.kernel.vo.portal.PortalQuerySqlRes;
+import com.bidr.kernel.vo.portal.QueryConditionReq;
+import com.bidr.kernel.vo.portal.statistic.AdvancedPivotReq;
 import com.bidr.platform.config.anno.ApiTrace;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
@@ -16,6 +22,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -148,6 +155,27 @@ public class AdminPortalController {
     @ApiOperation(value = "获取指定配置的sql")
     public String getPortalSql(PortalReq req) {
         return portalConfigService.getPortalSql(req.getName());
+    }
+
+    @Auth(AuthAdmin.class)
+    @ApiOperation(value = "实体Portal通用查询SQL回显")
+    @RequestMapping(path = {"/runtime-sql/general"}, method = {RequestMethod.POST})
+    public PortalQuerySqlRes generalRuntimeSql(@RequestParam String name, @RequestBody QueryConditionReq req) {
+        return portalConfigService.getEntityGeneralSql(name, req);
+    }
+
+    @Auth(AuthAdmin.class)
+    @ApiOperation(value = "实体Portal高级查询SQL回显")
+    @RequestMapping(path = {"/runtime-sql/advanced"}, method = {RequestMethod.POST})
+    public PortalQuerySqlRes advancedRuntimeSql(@RequestParam String name, @RequestBody AdvancedQueryReq req) {
+        return portalConfigService.getEntityAdvancedSql(name, req);
+    }
+
+    @Auth(AuthAdmin.class)
+    @ApiOperation(value = "实体Portal透视SQL回显")
+    @RequestMapping(path = {"/runtime-sql/pivot"}, method = {RequestMethod.POST})
+    public PortalQuerySqlRes pivotRuntimeSql(@RequestParam String name, @RequestBody AdvancedPivotReq req) {
+        return portalConfigService.getEntityPivotSql(name, req);
     }
 
 

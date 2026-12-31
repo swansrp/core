@@ -7,6 +7,7 @@ import com.bidr.kernel.utils.DbUtil;
 import com.bidr.kernel.utils.FuncUtil;
 import com.bidr.kernel.utils.ReflectionUtil;
 import com.bidr.kernel.vo.portal.AdvancedQueryReq;
+import com.bidr.kernel.vo.portal.PortalQuerySqlRes;
 import com.bidr.kernel.vo.portal.Query;
 import com.bidr.kernel.vo.portal.QueryConditionReq;
 import com.bidr.kernel.vo.query.QueryReqVO;
@@ -46,9 +47,18 @@ public interface AdminBaseQueryControllerInf<ENTITY, VO> extends AdminBaseInf<EN
 
     default Page<VO> query(Query query, QueryReqVO page) {
         defaultQuery(query);
+        QueryWrappers<ENTITY> built = buildQueryWrappers(query);
+        return getRepo().select(query, page.getCurrentPage(), page.getPageSize(),
+                built.aliasMap, built.havingFields, built.wrapper, getVoClass());
+    }
+
+    /**
+     * 构建本次查询的 wrapper 及别名/HAVING 口径（运行态查询与 SQL 回显共用，保证同源）
+     */
+    default QueryWrappers<ENTITY> buildQueryWrappers(Query query) {
         Map<String, String> aliasMap = null;
-        Set<String> havingFields;
-        Map<String, List<DynamicColumn>> selectApplyMap;
+        Set<String> havingFields = null;
+        Map<String, List<DynamicColumn>> selectApplyMap = null;
         MPJLambdaWrapper<ENTITY> wrapper = new MPJLambdaWrapper<>(getEntityClass());
         if (FuncUtil.isNotEmpty(getPortalService())) {
             aliasMap = getPortalService().getAliasMap();
@@ -56,9 +66,6 @@ public interface AdminBaseQueryControllerInf<ENTITY, VO> extends AdminBaseInf<EN
             wrapper = getPortalService().getDynamicJoinWrapper(wrapper, query.getSelectColumnCondition());
             havingFields = getPortalService().getHavingFields();
             selectApplyMap = getPortalService().getSelectApplyMap();
-        } else {
-            selectApplyMap = null;
-            havingFields = null;
         }
         Map<String, String> selectAliasMap = parseSelectApply(query.getSelectColumnCondition(), aliasMap, selectApplyMap, wrapper);
         addDynamicGroupBy(wrapper, selectAliasMap);
@@ -72,9 +79,62 @@ public interface AdminBaseQueryControllerInf<ENTITY, VO> extends AdminBaseInf<EN
         if (defaultHaveHavingFields || conditionHaveHavingFields) {
             Map<String, String> newAliasMap = new LinkedHashMap<>();
             wrapper = buildSubWrapperWithoutHavingField(query, havingFields, selectAliasMap, defaultHaveHavingFields, conditionHaveHavingFields, newAliasMap);
-            return getRepo().select(query, page.getCurrentPage(), page.getPageSize(), newAliasMap, null, wrapper, getVoClass());
-        } else {
-            return getRepo().select(query, page.getCurrentPage(), page.getPageSize(), selectAliasMap, havingFields, wrapper, getVoClass());
+            return new QueryWrappers<>(wrapper, newAliasMap, null);
+        }
+        return new QueryWrappers<>(wrapper, selectAliasMap, havingFields);
+    }
+
+    /**
+     * 拼装实体模式查询 SQL（不执行）：复用 {@link #query(Query, QueryReqVO)} 的同一套 wrapper 构建与条件解析
+     */
+    default PortalQuerySqlRes buildQuerySql(Query query, QueryReqVO page) {
+        defaultQuery(query);
+        QueryWrappers<ENTITY> built = buildQueryWrappers(query);
+        getRepo().parseQuery(query, built.aliasMap, built.havingFields, built.wrapper);
+        Class<?> mapperClass = ReflectionUtil.getSuperClassGenericType(getRepo().getClass(), 0);
+        String baseSelectSql = DbUtil.getRealSql(mapperClass, "selectJoinPage", built.wrapper);
+        getRepo().parseSort(query.getSortList(), built.aliasMap, built.wrapper);
+        String selectSql = DbUtil.getRealSql(mapperClass, "selectJoinPage", built.wrapper);
+        Long currentPage = page == null ? null : page.getCurrentPage();
+        Long pageSize = page == null ? null : page.getPageSize();
+        if (FuncUtil.isNotEmpty(currentPage) && FuncUtil.isNotEmpty(pageSize)) {
+            long offset = (currentPage - 1) * pageSize;
+            selectSql = selectSql + " LIMIT " + offset + ", " + pageSize;
+        }
+        PortalQuerySqlRes res = new PortalQuerySqlRes();
+        res.setDataMode("ENTITY");
+        res.setSql(selectSql);
+        res.setCountSql("SELECT COUNT(*) FROM (" + baseSelectSql + ") AS count_table");
+        res.setParameters(new LinkedHashMap<>());
+        return res;
+    }
+
+    default PortalQuerySqlRes buildGeneralQuerySql(QueryConditionReq req) {
+        if (!isAdmin()) {
+            beforeQuery(req);
+        }
+        return buildQuerySql(new Query(req), req);
+    }
+
+    default PortalQuerySqlRes buildAdvancedQuerySql(AdvancedQueryReq req) {
+        if (!isAdmin()) {
+            beforeQuery(req);
+        }
+        return buildQuerySql(new Query(req), req);
+    }
+
+    /**
+     * 查询 wrapper 构建产物：wrapper 与参与条件解析/排序的别名、HAVING 字段口径
+     */
+    class QueryWrappers<EN> {
+        final MPJLambdaWrapper<EN> wrapper;
+        final Map<String, String> aliasMap;
+        final Set<String> havingFields;
+
+        QueryWrappers(MPJLambdaWrapper<EN> wrapper, Map<String, String> aliasMap, Set<String> havingFields) {
+            this.wrapper = wrapper;
+            this.aliasMap = aliasMap;
+            this.havingFields = havingFields;
         }
     }
 

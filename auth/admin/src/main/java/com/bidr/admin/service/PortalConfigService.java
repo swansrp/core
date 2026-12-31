@@ -10,6 +10,7 @@ import com.bidr.admin.dao.entity.SysPortalColumn;
 import com.bidr.admin.dao.repository.SysPortalAssociateService;
 import com.bidr.admin.dao.repository.SysPortalColumnService;
 import com.bidr.admin.dao.repository.SysPortalService;
+import com.bidr.admin.holder.PortalConfigContext;
 import com.bidr.admin.vo.PortalReq;
 import com.bidr.admin.vo.PortalWithColumnsRes;
 import com.bidr.authorization.bo.role.RoleInfo;
@@ -28,11 +29,17 @@ import com.bidr.kernel.constant.dict.MetaTreeDict;
 import com.bidr.kernel.constant.dict.portal.PortalSortDict;
 import com.bidr.kernel.constant.err.ErrCodeSys;
 import com.bidr.kernel.controller.inf.AdminControllerInf;
+import com.bidr.kernel.controller.inf.base.AdminBaseQueryControllerInf;
+import com.bidr.kernel.controller.inf.statistic.AdminStatisticPivotInf;
 import com.bidr.kernel.utils.*;
 import com.bidr.kernel.validate.Validator;
 import com.bidr.kernel.vo.common.IdReqVO;
 import com.bidr.kernel.vo.common.KeyValueResVO;
+import com.bidr.kernel.vo.portal.AdvancedQueryReq;
+import com.bidr.kernel.vo.portal.PortalQuerySqlRes;
+import com.bidr.kernel.vo.portal.QueryConditionReq;
 import com.bidr.kernel.vo.portal.SortVO;
+import com.bidr.kernel.vo.portal.statistic.AdvancedPivotReq;
 import com.bidr.platform.config.portal.AdminPortal;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.swagger.annotations.Api;
@@ -761,15 +768,46 @@ public class PortalConfigService implements LoginFillTokenInf {
     }
 
     public String getPortalSql(String name) {
-        SysPortal sysPortal = sysPortalService.getByName(name, DEFAULT_CONFIG_ROLE_ID);
-        Validator.assertNotNull(sysPortal, ErrCodeSys.PA_DATA_NOT_EXIST, name);
-        Object bean = BeanUtil.getBean(sysPortal.getBean());
-        Validator.assertNotNull(bean, ErrCodeSys.PA_DATA_NOT_EXIST, name);
+        Object bean = resolvePortalBean(name);
         // 动态Portal（Matrix/Dataset）多个配置共享同一个Bean，无法从Bean本身区分，
         // 需要按Portal名称反查对应驱动生成SQL；传统Portal每个配置对应独立Bean，走原有逻辑
         if (bean instanceof PortalSqlInf) {
             return ((PortalSqlInf) bean).getPortalSql(name);
         }
         return ((AdminControllerInf<?, ?>) bean).getPortalSql();
+    }
+
+    /**
+     * 按 Portal 配置名解析其控制器 Bean；sys_portal.bean 可能存类名首字母大写（如 OmClueController），
+     * Spring 默认 Bean 名为首字母小写，故未命中原始名时回落 decapitalize 后再查
+     */
+    private Object resolvePortalBean(String name) {
+        SysPortal sysPortal = sysPortalService.getByNameOrDefault(name, PortalConfigContext.getPortalConfigRoleId());
+        Validator.assertNotNull(sysPortal, ErrCodeSys.PA_DATA_NOT_EXIST, name);
+        String beanName = sysPortal.getBean();
+        Object bean = FuncUtil.isNotEmpty(beanName) ? BeanUtil.getBean(beanName) : null;
+        if (bean == null && FuncUtil.isNotEmpty(beanName)) {
+            bean = BeanUtil.getBean(java.beans.Introspector.decapitalize(beanName));
+        }
+        Validator.assertNotNull(bean, ErrCodeSys.PA_DATA_NOT_EXIST, name);
+        return bean;
+    }
+
+    public PortalQuerySqlRes getEntityGeneralSql(String name, QueryConditionReq req) {
+        Object bean = resolvePortalBean(name);
+        Validator.assertTrue(bean instanceof AdminBaseQueryControllerInf, ErrCodeSys.PA_DATA_NOT_SUPPORT, "实体Portal查询SQL回显");
+        return ((AdminBaseQueryControllerInf<?, ?>) bean).buildGeneralQuerySql(req);
+    }
+
+    public PortalQuerySqlRes getEntityAdvancedSql(String name, AdvancedQueryReq req) {
+        Object bean = resolvePortalBean(name);
+        Validator.assertTrue(bean instanceof AdminBaseQueryControllerInf, ErrCodeSys.PA_DATA_NOT_SUPPORT, "实体Portal查询SQL回显");
+        return ((AdminBaseQueryControllerInf<?, ?>) bean).buildAdvancedQuerySql(req);
+    }
+
+    public PortalQuerySqlRes getEntityPivotSql(String name, AdvancedPivotReq req) {
+        Object bean = resolvePortalBean(name);
+        Validator.assertTrue(bean instanceof AdminStatisticPivotInf, ErrCodeSys.PA_DATA_NOT_SUPPORT, "实体Portal透视SQL回显");
+        return ((AdminStatisticPivotInf<?, ?>) bean).buildPivotSql(req);
     }
 }
