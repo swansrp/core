@@ -14,10 +14,14 @@ import com.bidr.forge.engine.driver.inf.DriverTreeInf;
 import com.bidr.forge.service.perm.ColumnAliasMap;
 import com.bidr.forge.service.perm.ColumnPermGuard;
 import com.bidr.forge.service.perm.PortalAccessGuard;
+import com.bidr.forge.service.statistic.PivotSqlParts;
 import com.bidr.forge.utils.SqlIdentifierUtil;
+import com.bidr.kernel.constant.err.ErrCodeSys;
+import com.bidr.kernel.exception.NoticeException;
 import com.bidr.kernel.utils.BeanUtil;
 import com.bidr.kernel.utils.FuncUtil;
 import com.bidr.kernel.utils.StringUtil;
+import com.bidr.kernel.vo.portal.statistic.AdvancedPivotReq;
 import com.bidr.kernel.vo.portal.statistic.StatisticRes;
 
 import java.util.*;
@@ -381,6 +385,22 @@ public interface PortalDriver<VO> extends DriverTreeInf<VO> {
             }
         }
         return columnName;
+    }
+
+    /**
+     * 拼装透视聚合 SQL（不执行），供「查看查询 SQL」回显运行态实际执行的透视 SQL
+     * <p>由 Matrix/Dataset 驱动按各自上下文实现；不支持透视的驱动保持默认抛错</p>
+     */
+    default PivotSqlParts buildPivotSql(AdvancedPivotReq req, String portalName, Long roleId) {
+        throw new NoticeException(ErrCodeSys.PA_DATA_NOT_SUPPORT, "当前驱动透视SQL回显");
+    }
+
+    /**
+     * 查询数据源是否为空（如 Dataset 尚未配置关联表）。运行态查询会直接短路返回空页，
+     * SQL 回显据此返回空 SQL 而非拼出非法残句
+     */
+    default boolean isEmptyQuerySource(String portalName, Long roleId) {
+        return false;
     }
 
     /**

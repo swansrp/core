@@ -250,6 +250,16 @@ public class DriverStatisticSupportService {
                                            AdvancedPivotReq req,
                                            StatisticQueryContext ctx,
                                            Map<String, String> aliasMap) {
+        PivotSqlParts parts = buildPivotSql(req, ctx, aliasMap);
+        return jdbc.executeQuery(parts.getSql(), parts.getParameters());
+    }
+
+    /**
+     * 拼装透视聚合 SQL（不执行）：「查看查询 SQL」与运行态查询共用同一份拼装逻辑，保证回显即所查
+     */
+    public PivotSqlParts buildPivotSql(AdvancedPivotReq req,
+                                       StatisticQueryContext ctx,
+                                       Map<String, String> aliasMap) {
         // 1: 校验度量；行维度与透视列至少其一非空（行维度可空=整体聚成一行；透视列可空=前端未配时下发的 total 虚拟列兜底）
         Validator.assertTrue(FuncUtil.isNotEmpty(req.getGroupColumns()) || FuncUtil.isNotEmpty(req.getPivotColumns()),
                 ErrCodeSys.PA_DATA_NOT_EXIST, "行维度列");
@@ -357,8 +367,8 @@ public class DriverStatisticSupportService {
             }
         }
 
-        // 6: 执行
-        return jdbc.executeQuery(sql.toString(), parameters);
+        // 6: 返回拼装结果（由调用方决定执行或回显）
+        return new PivotSqlParts(sql.toString(), parameters);
     }
 
     /**

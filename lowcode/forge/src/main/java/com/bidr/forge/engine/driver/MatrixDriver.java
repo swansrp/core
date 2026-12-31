@@ -10,6 +10,7 @@ import com.bidr.forge.engine.builder.SqlBuilder;
 import com.bidr.forge.service.perm.ColumnAliasMap;
 import com.bidr.forge.service.statistic.DriverStatisticSupportService;
 import com.bidr.forge.service.statistic.MatrixStatisticQueryContext;
+import com.bidr.forge.service.statistic.PivotSqlParts;
 import com.bidr.kernel.constant.CommonConst;
 import com.bidr.kernel.constant.err.ErrCodeSys;
 import com.bidr.kernel.jdbc.JdbcConnectService;
@@ -379,6 +380,15 @@ public class MatrixDriver implements PortalDriver<Map<String, Object>> {
         } finally {
             jdbcConnectService.resetToDefaultDataSource();
         }
+    }
+
+    @Override
+    public PivotSqlParts buildPivotSql(AdvancedPivotReq req, String portalName, Long roleId) {
+        MatrixColumns matrixColumns = driverStatisticSupportService.getMatrixColumns(portalName);
+        Validator.assertNotNull(matrixColumns, ErrCodeSys.PA_DATA_NOT_EXIST, "矩阵配置");
+        // 别名表已按当前用户列权限收窄，回显 SQL 与运行态透视同一口径
+        Map<String, String> aliasMap = buildAliasMap(portalName, roleId);
+        return driverStatisticSupportService.buildPivotSql(req, new MatrixStatisticQueryContext(matrixColumns), aliasMap);
     }
 
     /**

@@ -1,7 +1,10 @@
 package com.bidr.forge.controller.dynamic;
 
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.bidr.authorization.annotation.auth.Auth;
+import com.bidr.authorization.annotation.auth.AuthAdmin;
 import com.bidr.forge.engine.driver.PortalDriver;
+import com.bidr.forge.vo.portal.PortalSqlRes;
 import com.bidr.kernel.vo.common.IdReqVO;
 import com.bidr.kernel.vo.portal.AdvancedQueryReq;
 import com.bidr.kernel.vo.portal.QueryConditionReq;
@@ -146,5 +149,34 @@ public class DynamicQueryController extends DynamicBaseController {
         applyRowPolicy(portalName, req);
         applyPivotColumnPolicy(portalName, req);
         return stripPivotHiddenColumns(portalName, req, driver.pivot(req, portalName, getRoleId()));
+    }
+
+    @Auth(AuthAdmin.class)
+    @ApiOperation("通用查询SQL回显")
+    @PostMapping("/{portalName}/general/sql")
+    public PortalSqlRes generalSql(@PathVariable String portalName, @RequestBody QueryConditionReq req) {
+        PortalDriver<Map<String, Object>> driver = getDriver(portalName);
+        AdvancedQueryReq advReq = convertToAdvancedReq(req);
+        applyRowPolicy(portalName, advReq);
+        return buildQuerySql(driver, portalName, advReq);
+    }
+
+    @Auth(AuthAdmin.class)
+    @ApiOperation("高级查询SQL回显")
+    @PostMapping("/{portalName}/advanced/sql")
+    public PortalSqlRes advancedSql(@PathVariable String portalName, @RequestBody AdvancedQueryReq req) {
+        PortalDriver<Map<String, Object>> driver = getDriver(portalName);
+        applyRowPolicy(portalName, req);
+        return buildQuerySql(driver, portalName, req);
+    }
+
+    @Auth(AuthAdmin.class)
+    @ApiOperation("透视SQL回显")
+    @PostMapping("/{portalName}/pivot/sql")
+    public PortalSqlRes pivotSql(@PathVariable String portalName, @RequestBody AdvancedPivotReq req) {
+        PortalDriver<Map<String, Object>> driver = getDriver(portalName);
+        applyRowPolicy(portalName, req);
+        applyPivotColumnPolicy(portalName, req);
+        return buildPivotSql(driver, portalName, req);
     }
 }

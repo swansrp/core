@@ -13,6 +13,9 @@ import com.bidr.forge.engine.driver.MatrixDriver;
 import com.bidr.forge.engine.driver.PortalDriver;
 import com.bidr.forge.service.perm.PortalAccessGuard;
 import com.bidr.forge.service.perm.PortalRowPolicyService;
+import com.bidr.forge.service.statistic.PivotSqlParts;
+import com.bidr.forge.utils.SqlParamRenderUtil;
+import com.bidr.forge.vo.portal.PortalSqlRes;
 import com.bidr.kernel.constant.err.ErrCodeSys;
 import com.bidr.kernel.controller.inf.statistic.AdminStatisticPivotInf;
 import com.bidr.kernel.exception.NoticeException;
@@ -214,6 +217,40 @@ public class DynamicBaseController implements PortalSqlInf {
         Map<String, String> aliasMap = driver.buildAliasMap(portalName, getRoleId());
         SqlBuilder builder = driver.getSqlBuilder(portalName, getRoleId());
         return builder.buildSelect(new AdvancedQueryReq(), aliasMap, new LinkedHashMap<>());
+    }
+
+    /**
+     * 运行态普通查询 SQL 回显：与查询接口共用同一份别名映射/条件拼装，仅不执行
+     * <p>行级权限须在调用前已并入 req（与 queryPage 的调用顺序一致）</p>
+     */
+    protected PortalSqlRes buildQuerySql(PortalDriver<Map<String, Object>> driver, String portalName, AdvancedQueryReq req) {
+        // 与运行态 queryPage 的空数据源短路对齐：不返回无意义的残句 SQL
+        if (driver.isEmptyQuerySource(portalName, getRoleId())) {
+            return buildSqlRes(driver.getDataMode(), null, null, new LinkedHashMap<>());
+        }
+        Map<String, String> aliasMap = driver.buildAliasMap(portalName, getRoleId());
+        SqlBuilder builder = driver.getSqlBuilder(portalName, getRoleId());
+        Map<String, Object> parameters = new LinkedHashMap<>();
+        SqlBuilder.SqlParts parts = builder.buildSqlParts(req, aliasMap, parameters);
+        return buildSqlRes(driver.getDataMode(), parts.getSelectSql(), parts.getCountSql(), parameters);
+    }
+
+    /**
+     * 运行态透视 SQL 回显：复用透视执行前的同一份拼装逻辑（含行/列权限收窄后的请求）
+     */
+    protected PortalSqlRes buildPivotSql(PortalDriver<Map<String, Object>> driver, String portalName, AdvancedPivotReq req) {
+        PivotSqlParts parts = driver.buildPivotSql(req, portalName, getRoleId());
+        return buildSqlRes(driver.getDataMode(), parts.getSql(), null, parts.getParameters());
+    }
+
+    private PortalSqlRes buildSqlRes(PortalDataMode dataMode, String sql, String countSql,
+                                     Map<String, Object> parameters) {
+        PortalSqlRes res = new PortalSqlRes();
+        res.setDataMode(dataMode == null ? null : dataMode.name());
+        res.setSql(SqlParamRenderUtil.inlineNamedParams(sql, parameters));
+        res.setCountSql(countSql == null ? null : SqlParamRenderUtil.inlineNamedParams(countSql, parameters));
+        res.setParameters(parameters);
+        return res;
     }
 
     /**

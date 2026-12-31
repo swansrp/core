@@ -15,6 +15,7 @@ import com.bidr.forge.engine.builder.SqlBuilder;
 import com.bidr.forge.service.perm.ColumnAliasMap;
 import com.bidr.forge.service.statistic.DatasetStatisticQueryContext;
 import com.bidr.forge.service.statistic.DriverStatisticSupportService;
+import com.bidr.forge.service.statistic.PivotSqlParts;
 import com.bidr.kernel.jdbc.JdbcConnectService;
 import com.bidr.kernel.utils.FuncUtil;
 import com.bidr.kernel.vo.common.IdPidReqVO;
@@ -87,6 +88,12 @@ public class DatasetDriver implements PortalDriver<Map<String, Object>> {
             return null;
         }
         return dataset.getDataSource();
+    }
+
+    @Override
+    public boolean isEmptyQuerySource(String portalName, Long roleId) {
+        Long datasetId = getDatasetIdFromPortal(portalName, roleId);
+        return sysDatasetTableService.getByDatasetId(datasetId).isEmpty();
     }
 
     @Override
@@ -315,6 +322,19 @@ public class DatasetDriver implements PortalDriver<Map<String, Object>> {
             // 双保险：确保离开本方法时恢复到进入本方法前的数据源
             jdbcConnectService.restoreDataSource(prevDataSource);
         }
+    }
+
+    @Override
+    public PivotSqlParts buildPivotSql(AdvancedPivotReq req, String portalName, Long roleId) {
+        DatasetColumns datasetColumns = driverStatisticSupportService.getDatasetColumns(portalName);
+        List<SysDatasetTable> datasets = sysDatasetTableService.getByDatasetId(datasetColumns.getId());
+        // 列级授权口径与 pivot() 一致：无权列不进入上下文，避免回显 SQL 暴露隐藏列
+        List<SysDatasetColumn> columns = retainPermittedDatasetColumns(
+                sysDatasetColumnService.getByDatasetId(datasetColumns.getId()));
+        Map<String, String> aliasMap = buildStatisticAliasMap(columns);
+        DatasetStatisticQueryContext ctx = new DatasetStatisticQueryContext(
+                datasetColumns, datasets, columns, datasetColumns.getBaseFilter());
+        return driverStatisticSupportService.buildPivotSql(req, ctx, aliasMap);
     }
 
     // ========== 树形结构方法（暂不支持） ==========
