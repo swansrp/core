@@ -15,6 +15,8 @@ import com.bidr.kernel.vo.portal.AdvancedQueryReq;
 import com.bidr.kernel.vo.portal.PortalQuerySqlRes;
 import com.bidr.kernel.vo.portal.QueryConditionReq;
 import com.bidr.kernel.vo.portal.statistic.AdvancedPivotReq;
+import com.bidr.kernel.vo.portal.statistic.AdvancedSummaryReq;
+import com.bidr.kernel.vo.portal.statistic.GeneralSummaryReq;
 import com.bidr.platform.config.anno.ApiTrace;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
@@ -176,6 +178,20 @@ public class AdminPortalController {
     @RequestMapping(path = {"/runtime-sql/pivot"}, method = {RequestMethod.POST})
     public PortalQuerySqlRes pivotRuntimeSql(@RequestParam String name, @RequestBody AdvancedPivotReq req) {
         return portalConfigService.getEntityPivotSql(name, req);
+    }
+
+    @Auth(AuthAdmin.class)
+    @ApiOperation(value = "实体Portal通用汇总SQL回显")
+    @RequestMapping(path = {"/runtime-sql/summary/general"}, method = {RequestMethod.POST})
+    public PortalQuerySqlRes generalSummaryRuntimeSql(@RequestParam String name, @RequestBody GeneralSummaryReq req) {
+        return portalConfigService.getEntityGeneralSummarySql(name, req);
+    }
+
+    @Auth(AuthAdmin.class)
+    @ApiOperation(value = "实体Portal高级汇总SQL回显")
+    @RequestMapping(path = {"/runtime-sql/summary/advanced"}, method = {RequestMethod.POST})
+    public PortalQuerySqlRes advancedSummaryRuntimeSql(@RequestParam String name, @RequestBody AdvancedSummaryReq req) {
+        return portalConfigService.getEntityAdvancedSummarySql(name, req);
     }
 
 

@@ -14,6 +14,7 @@ import com.bidr.forge.engine.driver.PortalDriver;
 import com.bidr.forge.service.perm.PortalAccessGuard;
 import com.bidr.forge.service.perm.PortalRowPolicyService;
 import com.bidr.forge.service.statistic.PivotSqlParts;
+import com.bidr.forge.service.statistic.SummarySqlParts;
 import com.bidr.forge.utils.SqlParamRenderUtil;
 import com.bidr.forge.vo.portal.PortalSqlRes;
 import com.bidr.kernel.constant.err.ErrCodeSys;
@@ -240,6 +241,14 @@ public class DynamicBaseController implements PortalSqlInf {
      */
     protected PortalSqlRes buildPivotSql(PortalDriver<Map<String, Object>> driver, String portalName, AdvancedPivotReq req) {
         PivotSqlParts parts = driver.buildPivotSql(req, portalName, getRoleId());
+        return buildSqlRes(driver.getDataMode(), parts.getSql(), null, parts.getParameters());
+    }
+
+    /**
+     * 运行态汇总查询 SQL 回显：复用 summary 执行前的同一份拼装逻辑
+     */
+    protected PortalSqlRes buildSummarySql(PortalDriver<Map<String, Object>> driver, String portalName, AdvancedSummaryReq req) {
+        SummarySqlParts parts = driver.buildSummarySql(req, portalName, getRoleId());
         return buildSqlRes(driver.getDataMode(), parts.getSql(), null, parts.getParameters());
     }
 

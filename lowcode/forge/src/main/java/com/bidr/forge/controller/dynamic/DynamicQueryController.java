@@ -179,4 +179,23 @@ public class DynamicQueryController extends DynamicBaseController {
         applyPivotColumnPolicy(portalName, req);
         return buildPivotSql(driver, portalName, req);
     }
+
+    @Auth(AuthAdmin.class)
+    @ApiOperation("通用汇总SQL回显")
+    @PostMapping("/{portalName}/general/summary/sql")
+    public PortalSqlRes generalSummarySql(@PathVariable String portalName, @RequestBody GeneralSummaryReq req) {
+        PortalDriver<Map<String, Object>> driver = getDriver(portalName);
+        AdvancedSummaryReq advReq = convertToAdvancedReq(req);
+        applyRowPolicy(portalName, advReq);
+        return buildSummarySql(driver, portalName, advReq);
+    }
+
+    @Auth(AuthAdmin.class)
+    @ApiOperation("高级汇总SQL回显")
+    @PostMapping("/{portalName}/advanced/summary/sql")
+    public PortalSqlRes advancedSummarySql(@PathVariable String portalName, @RequestBody AdvancedSummaryReq req) {
+        PortalDriver<Map<String, Object>> driver = getDriver(portalName);
+        applyRowPolicy(portalName, req);
+        return buildSummarySql(driver, portalName, req);
+    }
 }

@@ -31,6 +31,7 @@ import com.bidr.kernel.constant.err.ErrCodeSys;
 import com.bidr.kernel.controller.inf.AdminControllerInf;
 import com.bidr.kernel.controller.inf.base.AdminBaseQueryControllerInf;
 import com.bidr.kernel.controller.inf.statistic.AdminStatisticPivotInf;
+import com.bidr.kernel.controller.inf.statistic.AdminStatisticSummaryInf;
 import com.bidr.kernel.utils.*;
 import com.bidr.kernel.validate.Validator;
 import com.bidr.kernel.vo.common.IdReqVO;
@@ -40,6 +41,8 @@ import com.bidr.kernel.vo.portal.PortalQuerySqlRes;
 import com.bidr.kernel.vo.portal.QueryConditionReq;
 import com.bidr.kernel.vo.portal.SortVO;
 import com.bidr.kernel.vo.portal.statistic.AdvancedPivotReq;
+import com.bidr.kernel.vo.portal.statistic.AdvancedSummaryReq;
+import com.bidr.kernel.vo.portal.statistic.GeneralSummaryReq;
 import com.bidr.platform.config.portal.AdminPortal;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.swagger.annotations.Api;
@@ -809,5 +812,17 @@ public class PortalConfigService implements LoginFillTokenInf {
         Object bean = resolvePortalBean(name);
         Validator.assertTrue(bean instanceof AdminStatisticPivotInf, ErrCodeSys.PA_DATA_NOT_SUPPORT, "实体Portal透视SQL回显");
         return ((AdminStatisticPivotInf<?, ?>) bean).buildPivotSql(req);
+    }
+
+    public PortalQuerySqlRes getEntityGeneralSummarySql(String name, GeneralSummaryReq req) {
+        Object bean = resolvePortalBean(name);
+        Validator.assertTrue(bean instanceof AdminStatisticSummaryInf, ErrCodeSys.PA_DATA_NOT_SUPPORT, "实体Portal汇总SQL回显");
+        return ((AdminStatisticSummaryInf<?, ?>) bean).buildGeneralSummarySql(req);
+    }
+
+    public PortalQuerySqlRes getEntityAdvancedSummarySql(String name, AdvancedSummaryReq req) {
+        Object bean = resolvePortalBean(name);
+        Validator.assertTrue(bean instanceof AdminStatisticSummaryInf, ErrCodeSys.PA_DATA_NOT_SUPPORT, "实体Portal汇总SQL回显");
+        return ((AdminStatisticSummaryInf<?, ?>) bean).buildAdvancedSummarySql(req);
     }
 }

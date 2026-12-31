@@ -111,11 +111,39 @@ public class DriverStatisticSupportService {
         if (ctx instanceof DatasetStatisticQueryContext) {
             return summary(jdbc, req, (DatasetStatisticQueryContext) ctx, aliasMap);
         }
+        Map<String, Object> parameters = new LinkedHashMap<>();
+        String sql = buildSummarySqlText(req, ctx, aliasMap, parameters);
+        if (sql == null) {
+            return Collections.emptyMap();
+        }
+        List<Map<String, Object>> result = jdbc.executeQuery(sql, parameters);
+        if (FuncUtil.isEmpty(result)) {
+            return Collections.emptyMap();
+        }
+        return result.get(0);
+    }
 
+    /**
+     * 拼装汇总查询 SQL（不执行）：「查看查询 SQL」与运行态 summary 共用同一份拼装逻辑
+     */
+    public SummarySqlParts buildSummarySql(AdvancedSummaryReq req,
+                                           StatisticQueryContext ctx,
+                                           Map<String, String> aliasMap) {
+        Map<String, Object> parameters = new LinkedHashMap<>();
+        String sql = ctx instanceof DatasetStatisticQueryContext
+                ? buildDatasetSummarySqlText(req, (DatasetStatisticQueryContext) ctx, aliasMap, parameters)
+                : buildSummarySqlText(req, ctx, aliasMap, parameters);
+        return new SummarySqlParts(sql, parameters);
+    }
+
+    private String buildSummarySqlText(AdvancedSummaryReq req,
+                                       StatisticQueryContext ctx,
+                                       Map<String, String> aliasMap,
+                                       Map<String, Object> parameters) {
         // 1. 构建 SELECT 部分
         List<String> columns = req.getColumns();
         if (FuncUtil.isEmpty(columns)) {
-            return Collections.emptyMap();
+            return null;
         }
 
         List<String> innerSelectParts = new ArrayList<>();
@@ -130,7 +158,6 @@ public class DriverStatisticSupportService {
         String outerSelectSql = String.join(", ", outerSelectParts);
 
         // 2. 构建 FROM 和 WHERE 部分
-        Map<String, Object> parameters = new LinkedHashMap<>();
         BaseSqlBuilder builder = ctx.getConditionBuilder();
         // 使用 buildQueryClauses 获取 WHERE/GROUP BY/HAVING，不包含 ORDER BY
         String whereSql = builder.buildQueryClauses(req, aliasMap, parameters, false);
@@ -142,13 +169,7 @@ public class DriverStatisticSupportService {
         sql.append(" FROM ").append(ctx.getFromSql());
         sql.append(whereSql);
         sql.append(") tt");
-
-        // 3. 执行查询
-        List<Map<String, Object>> result = jdbc.executeQuery(sql.toString(), parameters);
-        if (FuncUtil.isEmpty(result)) {
-            return Collections.emptyMap();
-        }
-        return result.get(0);
+        return sql.toString();
     }
 
     /**
@@ -169,10 +190,26 @@ public class DriverStatisticSupportService {
                                        AdvancedSummaryReq req,
                                        DatasetStatisticQueryContext ctx,
                                        Map<String, String> aliasMap) {
+        Map<String, Object> parameters = new LinkedHashMap<>();
+        String sql = buildDatasetSummarySqlText(req, ctx, aliasMap, parameters);
+        if (sql == null) {
+            return Collections.emptyMap();
+        }
+        List<Map<String, Object>> result = jdbc.executeQuery(sql, parameters);
+        if (FuncUtil.isEmpty(result)) {
+            return Collections.emptyMap();
+        }
+        return result.get(0);
+    }
+
+    private String buildDatasetSummarySqlText(AdvancedSummaryReq req,
+                                              DatasetStatisticQueryContext ctx,
+                                              Map<String, String> aliasMap,
+                                              Map<String, Object> parameters) {
         // 1. 构建 SELECT 部分
         List<String> columns = req.getColumns();
         if (FuncUtil.isEmpty(columns)) {
-            return Collections.emptyMap();
+            return null;
         }
 
         List<String> innerSelectParts = new ArrayList<>();
@@ -186,7 +223,6 @@ public class DriverStatisticSupportService {
         String outerSelectSql = String.join(", ", outerSelectParts);
 
         BaseSqlBuilder builder = ctx.getConditionBuilder();
-        Map<String, Object> parameters = new LinkedHashMap<>();
 
         // 2. 无条件：直接用 ctx.getFromSql()（保留 Dataset 默认 ORDER BY）
         if (FuncUtil.isEmpty(req.getCondition())) {
@@ -198,12 +234,7 @@ public class DriverStatisticSupportService {
 
             // preview SQL 里的常驻过滤谓词参数（token 绑定）并入执行参数
             parameters.putAll(ctx.getPreviewParams());
-
-            List<Map<String, Object>> result = jdbc.executeQuery(sql.toString(), parameters);
-            if (FuncUtil.isEmpty(result)) {
-                return Collections.emptyMap();
-            }
-            return result.get(0);
+            return sql.toString();
         }
 
         // 3. 有条件：条件构建在外层（builder 的 formatColumnName 会把字段映射到 t.输出别名），
@@ -218,12 +249,7 @@ public class DriverStatisticSupportService {
                 .append(" FROM ").append(fromSql)
                 .append(clausesWithoutOrder)
                 .append(") tt");
-
-        List<Map<String, Object>> result = jdbc.executeQuery(sql.toString(), parameters);
-        if (FuncUtil.isEmpty(result)) {
-            return Collections.emptyMap();
-        }
-        return result.get(0);
+        return sql.toString();
     }
 
     /**

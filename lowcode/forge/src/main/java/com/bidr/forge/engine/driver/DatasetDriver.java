@@ -16,6 +16,7 @@ import com.bidr.forge.service.perm.ColumnAliasMap;
 import com.bidr.forge.service.statistic.DatasetStatisticQueryContext;
 import com.bidr.forge.service.statistic.DriverStatisticSupportService;
 import com.bidr.forge.service.statistic.PivotSqlParts;
+import com.bidr.forge.service.statistic.SummarySqlParts;
 import com.bidr.kernel.jdbc.JdbcConnectService;
 import com.bidr.kernel.utils.FuncUtil;
 import com.bidr.kernel.vo.common.IdPidReqVO;
@@ -335,6 +336,18 @@ public class DatasetDriver implements PortalDriver<Map<String, Object>> {
         DatasetStatisticQueryContext ctx = new DatasetStatisticQueryContext(
                 datasetColumns, datasets, columns, datasetColumns.getBaseFilter());
         return driverStatisticSupportService.buildPivotSql(req, ctx, aliasMap);
+    }
+
+    @Override
+    public SummarySqlParts buildSummarySql(AdvancedSummaryReq req, String portalName, Long roleId) {
+        DatasetColumns datasetColumns = driverStatisticSupportService.getDatasetColumns(portalName);
+        List<SysDatasetTable> datasets = sysDatasetTableService.getByDatasetId(datasetColumns.getId());
+        List<SysDatasetColumn> columns = retainPermittedDatasetColumns(
+                sysDatasetColumnService.getByDatasetId(datasetColumns.getId()));
+        Map<String, String> aliasMap = buildStatisticAliasMap(columns);
+        DatasetStatisticQueryContext ctx = new DatasetStatisticQueryContext(
+                datasetColumns, datasets, columns, datasetColumns.getBaseFilter());
+        return driverStatisticSupportService.buildSummarySql(req, ctx, aliasMap);
     }
 
     // ========== 树形结构方法（暂不支持） ==========

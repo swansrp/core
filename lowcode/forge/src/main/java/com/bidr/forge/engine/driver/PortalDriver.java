@@ -15,6 +15,7 @@ import com.bidr.forge.service.perm.ColumnAliasMap;
 import com.bidr.forge.service.perm.ColumnPermGuard;
 import com.bidr.forge.service.perm.PortalAccessGuard;
 import com.bidr.forge.service.statistic.PivotSqlParts;
+import com.bidr.forge.service.statistic.SummarySqlParts;
 import com.bidr.forge.utils.SqlIdentifierUtil;
 import com.bidr.kernel.constant.err.ErrCodeSys;
 import com.bidr.kernel.exception.NoticeException;
@@ -22,6 +23,7 @@ import com.bidr.kernel.utils.BeanUtil;
 import com.bidr.kernel.utils.FuncUtil;
 import com.bidr.kernel.utils.StringUtil;
 import com.bidr.kernel.vo.portal.statistic.AdvancedPivotReq;
+import com.bidr.kernel.vo.portal.statistic.AdvancedSummaryReq;
 import com.bidr.kernel.vo.portal.statistic.StatisticRes;
 
 import java.util.*;
@@ -393,6 +395,13 @@ public interface PortalDriver<VO> extends DriverTreeInf<VO> {
      */
     default PivotSqlParts buildPivotSql(AdvancedPivotReq req, String portalName, Long roleId) {
         throw new NoticeException(ErrCodeSys.PA_DATA_NOT_SUPPORT, "当前驱动透视SQL回显");
+    }
+
+    /**
+     * 拼装汇总查询 SQL（不执行），供「查看查询 SQL」回显运行态 summary SQL
+     */
+    default SummarySqlParts buildSummarySql(AdvancedSummaryReq req, String portalName, Long roleId) {
+        throw new NoticeException(ErrCodeSys.PA_DATA_NOT_SUPPORT, "当前驱动汇总SQL回显");
     }
 
     /**
