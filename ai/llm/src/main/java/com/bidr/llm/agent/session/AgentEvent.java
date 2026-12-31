@@ -5,6 +5,7 @@ import com.bidr.llm.agent.file.FileRef;
 import lombok.Data;
 
 import java.io.Serializable;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -61,6 +62,14 @@ public class AgentEvent implements Serializable {
      * key 不入事件——前端 chips 渲染只需前四项，读取内容走存储端口按 file_id 换回完整引用）
      */
     public static final String FILE_ATTACHED = "file_attached";
+
+    /**
+     * 会话附件已撤回（#161/#162 方案 A，2026-12-31；payload 至少 file_id，snake_case 与
+     * FILE_ATTACHED 同口径）。回放口径＝FILE_ATTACHED 登记、FILE_REMOVED 撤回，按 seq 顺序
+     * 回放的净存活 fileId 集合是名额与模型上下文的唯一正源；不认识的旧消费方（Reducer/前端
+     * 未知事件分支）默认忽略本事件，append-only 流零破坏。
+     */
+    public static final String FILE_REMOVED = "file_removed";
 
     /**
      * 会话产物已生成可下载（P2a；payload：{@link AgentArtifact} 事件视图——file_id/name/size/
@@ -122,6 +131,17 @@ public class AgentEvent implements Serializable {
         if (parseChars != null && parseChars > 0) {
             payload.put("parse_chars", parseChars);
         }
+        return payload;
+    }
+
+    /**
+     * 撤回事件（{@link #FILE_REMOVED}）payload 的唯一组装口（与 {@code fileAttachedPayload}
+     * 同为键口径不漂移的约定）：存储引用在场＝file_id/name/size/mime 同四键（前端文件卡可按
+     * name 兜底展示撤回对象）；引用缺席（存储已清理/能力未装配）＝只带 file_id 的最小 payload。
+     */
+    public static Map<String, Object> fileRemovedPayload(String fileId, FileRef ref) {
+        Map<String, Object> payload = ref == null ? new LinkedHashMap<>() : ref.toEventPayload();
+        payload.put("file_id", fileId);
         return payload;
     }
 }

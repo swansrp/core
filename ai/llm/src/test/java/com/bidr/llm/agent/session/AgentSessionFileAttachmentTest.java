@@ -264,6 +264,177 @@ public class AgentSessionFileAttachmentTest {
         assertThrows(IllegalArgumentException.class, () -> ctx.attachFile(null));
     }
 
+    // ---------------- 撤回已登记附件（#161/#162 方案 A，2026-12-31） ----------------
+
+    /** 名额释放（口径②「整个生命周期累计存活 10 个」）：10 attach → 撤回 1 → 第 11 个放行 */
+    @Test
+    public void removalFreesQuotaForEleventhAttachment() {
+        seedSession(OWNER);
+        AgentFileStore fileStore = Mockito.mock(AgentFileStore.class);
+        AtomicInteger seq = new AtomicInteger();
+        when(fileStore.put(anyString(), anyString(), any(), any(byte[].class)))
+                .thenAnswer(invocation -> new FileRef("f-" + seq.incrementAndGet(), invocation.getArgument(1),
+                        ((byte[]) invocation.getArgument(3)).length, invocation.getArgument(2), "k"));
+        when(fileStore.get(anyString(), anyString())).thenReturn(null);
+
+        AgentSessionController controller = controller(OWNER, fileStore, null, service(Collections.emptyList()));
+        ReflectionTestUtils.setField(controller, "maxFilesPerSession", 10);
+
+        MockMultipartFile file = new MockMultipartFile("file", "a.txt", "text/plain", "hi".getBytes());
+        for (int i = 0; i < 10; i++) {
+            assertNotNull(controller.uploadFile(SESSION, file, true));
+        }
+        ServiceException full = assertThrows(ServiceException.class, () -> controller.uploadFile(SESSION, file, true));
+        assertTrue(full.getMessage().contains("附件数量已达上限 10"));
+
+        // 撤回件存储引用缺席（get 回 null）＝file_removed 只带 file_id 的最小 payload 腿
+        controller.deleteStagedFile(SESSION, "f-1");
+
+        assertNotNull("撤回后名额必须释放：第 11 个附件放行", controller.uploadFile(SESSION, file, true));
+    }
+
+    /** 净数回放（口径①）：撤回后 listFiles 不含该件、事件流落 file_removed；同 fileId 可重新登记复活 */
+    @Test
+    public void listFilesReplaysNetAliveAfterRemoval() {
+        seedSession(OWNER);
+        AgentFileStore fileStore = Mockito.mock(AgentFileStore.class);
+        when(fileStore.put(anyString(), anyString(), any(), any(byte[].class)))
+                .thenAnswer(invocation -> new FileRef("f-1", invocation.getArgument(1),
+                        ((byte[]) invocation.getArgument(3)).length, invocation.getArgument(2), "k"));
+        when(fileStore.get(anyString(), anyString()))
+                .thenAnswer(invocation -> new FileRef((String) invocation.getArgument(1),
+                        "a.txt", 2L, "text/plain", "k"));
+
+        AgentSessionController controller = controller(OWNER, fileStore, null, service(Collections.emptyList()));
+        controller.uploadFile(SESSION, new MockMultipartFile("file", "a.txt", "text/plain", "hi".getBytes()), true);
+        assertNotNull(controller.attachFile(SESSION, "f-2"));
+        assertEquals(2, controller.listFiles(SESSION).size());
+
+        controller.deleteStagedFile(SESSION, "f-1");
+
+        List<String> aliveIds = new ArrayList<>();
+        for (AgentFileView view : controller.listFiles(SESSION)) {
+            aliveIds.add(view.fileId());
+        }
+        assertEquals("撤回件不得出现在清单（净存活回放）", Collections.singletonList("f-2"), aliveIds);
+        int removedEvents = 0;
+        for (AgentEvent event : store.events(SESSION, 0)) {
+            if (AgentEvent.FILE_REMOVED.equals(event.getType())) {
+                removedEvents++;
+            }
+        }
+        assertEquals("撤回必须落 file_removed 事件（名额与上下文的唯一正源）", 1, removedEvents);
+
+        assertNotNull("先撤后登＝在场：同 fileId 可重新登记", controller.attachFile(SESSION, "f-1"));
+        assertEquals(2, controller.listFiles(SESSION).size());
+    }
+
+    /** 幂等：重复撤回/撤回不存在的附件均直接成功，不重复落 file_removed */
+    @Test
+    public void repeatedRemoveIsIdempotent() {
+        seedSession(OWNER);
+        AgentFileStore fileStore = Mockito.mock(AgentFileStore.class);
+        when(fileStore.put(anyString(), anyString(), any(), any(byte[].class)))
+                .thenAnswer(invocation -> new FileRef("f-1", invocation.getArgument(1),
+                        ((byte[]) invocation.getArgument(3)).length, invocation.getArgument(2), "k"));
+        when(fileStore.get(anyString(), anyString()))
+                .thenAnswer(invocation -> "f-1".equals(invocation.getArgument(1))
+                        ? new FileRef("f-1", "a.txt", 2L, "text/plain", "k") : null);
+
+        AgentSessionController controller = controller(OWNER, fileStore, null, service(Collections.emptyList()));
+        controller.uploadFile(SESSION, new MockMultipartFile("file", "a.txt", "text/plain", "hi".getBytes()), true);
+
+        controller.deleteStagedFile(SESSION, "f-1");
+        controller.deleteStagedFile(SESSION, "f-1");
+        controller.deleteStagedFile(SESSION, "f-never");
+
+        int removedEvents = 0;
+        for (AgentEvent event : store.events(SESSION, 0)) {
+            if (AgentEvent.FILE_REMOVED.equals(event.getType())) {
+                removedEvents++;
+            }
+        }
+        assertEquals("回放已不在场/不存在的附件不得重复落撤回事件", 1, removedEvents);
+    }
+
+    /** 暂存件原行为不变：attach=false 上传后删除＝只物理清理（delete 被调），不落 file_removed/file_attached */
+    @Test
+    public void stagedDeleteKeepsOriginalBehavior() {
+        seedSession(OWNER);
+        AgentFileStore fileStore = Mockito.mock(AgentFileStore.class);
+        FileRef staged = new FileRef("f-stage", "b.txt", 2L, "text/plain", "k");
+        when(fileStore.put(anyString(), anyString(), any(), any(byte[].class))).thenReturn(staged);
+        when(fileStore.get(anyString(), anyString())).thenReturn(staged);
+
+        AgentSessionController controller = controller(OWNER, fileStore, null, service(Collections.emptyList()));
+        controller.uploadFile(SESSION, new MockMultipartFile("file", "b.txt", "text/plain", "hi".getBytes()), false);
+
+        for (AgentEvent event : store.events(SESSION, 0)) {
+            assertFalse("暂存上传不得登记", AgentEvent.FILE_ATTACHED.equals(event.getType()));
+        }
+        controller.deleteStagedFile(SESSION, "f-stage");
+        verify(fileStore).delete(staged);
+        for (AgentEvent event : store.events(SESSION, 0)) {
+            assertFalse("暂存件删除不得落撤回事件", AgentEvent.FILE_REMOVED.equals(event.getType()));
+        }
+    }
+
+    /** 撤回件不进新 run 上下文（口径①）：每 run 上下文按事件流重建，首轮提示词与无附件逐字节相等 */
+    @Test
+    public void removedFileExcludedFromNewRunContext() throws Exception {
+        seedSession(OWNER);
+        String content = "撤回后不应再进上下文的正文";
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        InMemoryFileStore fileStore = new InMemoryFileStore();
+        fileStore.seed(new FileRef("f-gone", "已撤.txt", bytes.length, "text/plain",
+                "agent-session/1/s/f-gone.txt"), bytes);
+        attachEvent("f-gone", "已撤.txt", bytes.length, "text/plain");
+        // 撤回（与 HTTP 端点同事件语义：FILE_REMOVED 落流即生效）
+        new AgentSessionContext(store.getState(SESSION), store, Collections.emptyMap())
+                .emit(AgentEvent.FILE_REMOVED, AgentEvent.fileRemovedPayload("f-gone",
+                        new FileRef("f-gone", "已撤.txt", bytes.length, "text/plain", null)));
+
+        AgentSessionContext ctx = ctx(fileStore);
+        assertTrue("撤回件不在净存活清单", ctx.attachedFiles().isEmpty());
+
+        RecordingModel model = new RecordingModel();
+        new PromptCapturingAgent(model, "【任务】原样提示词").start(ctx, Collections.emptyMap());
+        assertEquals("撤回后新 run 提示词必须与无附件版本逐字节相等", "【任务】原样提示词", model.firstUserText());
+        assertTrue("撤回件正文不得被读取注入", fileStore.readCalls.isEmpty());
+    }
+
+    /** 逐轮注入同样跳过撤回件：登记后、注入前撤回 → pendingUserText 返回 null */
+    @Test
+    public void pendingUserTextSkipsRemovedLateAttachment() throws Exception {
+        seedSession(OWNER);
+        InMemoryFileStore fileStore = new InMemoryFileStore();
+        AgentSessionContext ctx = ctx(fileStore);
+        new PromptCapturingAgent(new RecordingModel(), "业务提示词").start(ctx, Collections.emptyMap());
+
+        byte[] bytes = "刚传就撤的正文".getBytes(StandardCharsets.UTF_8);
+        fileStore.seed(new FileRef("f-late-gone", "迟到的撤回.txt", bytes.length, "text/plain", "k"), bytes);
+        attachEvent("f-late-gone", "迟到的撤回.txt", bytes.length, "text/plain");
+        ctx.emit(AgentEvent.FILE_REMOVED, AgentEvent.fileRemovedPayload("f-late-gone", null));
+
+        assertNull("撤回件不得在下一轮注入", ctx.pendingUserText());
+    }
+
+    /** 撤回后重新登记：净存活回放翻转回在场（先撤后登＝在场），attachedFiles 恢复 */
+    @Test
+    public void reattachAfterRemovalRestoresFile() {
+        seedSession(OWNER);
+        attachEvent("f-again", "再来.txt", 3L, "text/plain");
+        AgentSessionContext ctx = new AgentSessionContext(store.getState(SESSION), store, Collections.emptyMap());
+        assertEquals(1, ctx.attachedFiles().size());
+
+        ctx.emit(AgentEvent.FILE_REMOVED, AgentEvent.fileRemovedPayload("f-again", null));
+        assertTrue(ctx.attachedFiles().isEmpty());
+
+        attachEvent("f-again", "再来.txt", 3L, "text/plain");
+        assertEquals("先撤后登＝在场", 1, ctx.attachedFiles().size());
+        assertEquals("f-again", ctx.attachedFiles().get(0).fileId());
+    }
+
     // ---------------- 上传端点：归属与上限 ----------------
 
     /** 归属：未登录（operator 解析为空）即 fail-closed，不回落 anonymous */

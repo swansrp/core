@@ -38,6 +38,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -493,18 +494,28 @@ public class AgentSessionController {
     }
 
     /**
-     * 删除暂存附件（仅限尚未登记的附件）：前端移除素材 chip 时调用，清对象存储＋解析状态。
-     * 已登记（进入会话上下文）的附件不允许删除——模型侧可见性由事件流决定，本端点不做撤回；
-     * 幂等：附件不存在直接返回成功。
+     * 删除/撤回会话附件（复用原「删除暂存件」端点，前端零新增 API）：<b>暂存（未登记）件</b>
+     * 原行为不变——清对象存储＋解析状态；<b>已登记（file_attached 在场）件</b>改为<b>撤回</b>
+     * （#161/#162 方案 A，2026-12-31，推翻原「不做撤回」口径）：追加
+     * {@link AgentEvent#FILE_REMOVED} 事件，回放后名额释放（口径②「整个生命周期累计存活 10 个」）、
+     * 下一次 run 的模型上下文不再注入该件（口径①：已进入历史轮次的附件同样允许撤回——每 run
+     * 上下文按事件流重建，剔除简单一致）。撤回件与暂存件同口径物理删存储对象（事件流回放不依赖
+     * 存储对象在场，删除失败只 warn 不影响撤回语义）。幂等：附件不存在/重复撤回（回放已不在场）
+     * 均直接成功；撤回事件写失败（seq&lt;=0）不回 200——事件流是名额与上下文的唯一正源（I-2 同源）。
      */
     @PostMapping("/session/{sessionId}/files/{fileId}/delete")
     public void deleteStagedFile(@PathVariable("sessionId") String sessionId,
                                  @PathVariable("fileId") String fileId) {
         requireSessionOwner(sessionId);
-        if (isAttached(sessionId, fileId)) {
-            throw new ServiceException("附件已进入会话上下文，不能删除");
-        }
         AgentFileStore fileStore = fileCapabilityResolver.fileStore();
+        if (isAttached(sessionId, fileId)) {
+            FileRef ref = fileStore == null ? null : fileStore.get(sessionId, fileId);
+            long seq = agentSessionService.detachFile(sessionId, fileId, ref);
+            if (seq <= 0) {
+                throw new ServiceException("撤回事件写入失败，请重试");
+            }
+            log.info("已登记附件已撤回: sessionId={}, fileId={}", sessionId, fileId);
+        }
         if (fileStore == null) {
             return;
         }
@@ -516,8 +527,8 @@ public class AgentSessionController {
         try {
             fileStore.delete(ref);
         } catch (Exception e) {
-            // 存储实现可能不支持删除（端口默认 no-op/实现抛错）：不影响前端移除素材
-            log.warn("暂存附件删除失败（不影响前端移除）: sessionId={}, fileId={}, error={}",
+            // 存储实现可能不支持删除（端口默认 no-op/实现抛错）：不影响前端移除/撤回
+            log.warn("附件存储删除失败（不影响前端移除/撤回）: sessionId={}, fileId={}, error={}",
                     sessionId, fileId, e.getMessage());
         }
     }
@@ -590,24 +601,17 @@ public class AgentSessionController {
     }
 
     /**
-     * 本会话附件清单（文件卡回显/刷新恢复的数据源）：以事件流为正源按
-     * {@link AgentEvent#FILE_ATTACHED} 顺序返回；存储端口在场时经
-     * {@link AgentFileStore#get(String, String)} 补全元数据，响应统一收窄为
-     * {@link AgentFileView}（m-r2-7：不回传存储 key；事件重建的引用本身 key 为 null）。
+     * 本会话附件清单（文件卡回显/刷新恢复的数据源）：以事件流为正源按净存活回放
+     * （{@link #liveAttachmentRefs}——FILE_ATTACHED 登记、FILE_REMOVED 撤回）返回在场的附件，
+     * 登记顺序输出；存储端口在场时经 {@link AgentFileStore#get(String, String)} 补全元数据，
+     * 响应统一收窄为 {@link AgentFileView}（m-r2-7：不回传存储 key；事件重建的引用本身 key 为 null）。
      */
     @GetMapping("/session/{sessionId}/files")
     public List<AgentFileView> listFiles(@PathVariable("sessionId") String sessionId) {
         requireSessionOwner(sessionId);
         AgentFileStore fileStore = fileCapabilityResolver.fileStore();
         List<AgentFileView> result = new ArrayList<>();
-        for (AgentEvent event : agentSessionService.events(sessionId, 0)) {
-            if (!AgentEvent.FILE_ATTACHED.equals(event.getType()) || !(event.getPayload() instanceof Map)) {
-                continue;
-            }
-            FileRef rebuilt = FileRef.fromEventPayload((Map<?, ?>) event.getPayload());
-            if (rebuilt == null) {
-                continue;
-            }
+        for (FileRef rebuilt : liveAttachmentRefs(sessionId).values()) {
             FileRef stored = fileStore == null ? null : fileStore.get(sessionId, rebuilt.fileId());
             result.add(AgentFileView.of(stored == null ? rebuilt : stored));
         }
@@ -902,29 +906,40 @@ public class AgentSessionController {
         return state;
     }
 
-    /** 已登记附件数（事件流正源；上传前置校验数量上限用） */
-    private int attachmentCount(String sessionId) {
-        int count = 0;
+    /**
+     * 附件事件按序回放为净存活集合（#161/#162 方案 A 的唯一回放口）：FILE_ATTACHED 登记、
+     * FILE_REMOVED 撤回，按 fileId 去重、后到事件优先——同 fileId 先撤回后登记＝在场，
+     * 先登记后撤回＝不在场。{@link #attachmentCount}/{@link #isAttached}/{@link #listFiles}
+     * 与撤回闸共用本回放，名额与清单口径不再各写一遍（会话模型上下文侧同口径回放见
+     * {@code AgentSessionContext}）。
+     */
+    private Map<String, FileRef> liveAttachmentRefs(String sessionId) {
+        Map<String, FileRef> alive = new LinkedHashMap<>();
         for (AgentEvent event : agentSessionService.events(sessionId, 0)) {
-            if (AgentEvent.FILE_ATTACHED.equals(event.getType())) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    /** 该附件是否已登记（事件流正源；登记幂等与暂存件删除闸共用） */
-    private boolean isAttached(String sessionId, String fileId) {
-        for (AgentEvent event : agentSessionService.events(sessionId, 0)) {
-            if (!AgentEvent.FILE_ATTACHED.equals(event.getType()) || !(event.getPayload() instanceof Map)) {
+            if (!(event.getPayload() instanceof Map)) {
                 continue;
             }
             FileRef rebuilt = FileRef.fromEventPayload((Map<?, ?>) event.getPayload());
-            if (rebuilt != null && fileId.equals(rebuilt.fileId())) {
-                return true;
+            if (rebuilt == null || rebuilt.fileId() == null) {
+                continue;
+            }
+            if (AgentEvent.FILE_ATTACHED.equals(event.getType())) {
+                alive.put(rebuilt.fileId(), rebuilt);
+            } else if (AgentEvent.FILE_REMOVED.equals(event.getType())) {
+                alive.remove(rebuilt.fileId());
             }
         }
-        return false;
+        return alive;
+    }
+
+    /** 净存活附件数（事件流回放；上传/登记前置校验数量上限用——撤回即释放名额） */
+    private int attachmentCount(String sessionId) {
+        return liveAttachmentRefs(sessionId).size();
+    }
+
+    /** 该附件是否在场（净存活回放；登记幂等与撤回闸共用） */
+    private boolean isAttached(String sessionId, String fileId) {
+        return liveAttachmentRefs(sessionId).containsKey(fileId);
     }
 
     /** 取存储侧完整引用（登记/删除暂存件共用）：能力未装配与附件不存在都回人话 */

@@ -263,37 +263,63 @@ public class AgentSessionContext {
     }
 
     /**
+     * 附件事件按序回放为净存活清单（#161/#162 方案 A 的上下文侧唯一回放口）：FILE_ATTACHED
+     * 登记、FILE_REMOVED 撤回，按 fileId 去重、后到事件优先——同 fileId 先撤回后登记＝在场，
+     * 先登记后撤回＝不在场。{@link #attachedFiles()}（首轮注入）与 {@link #pendingUserText()}
+     * （逐轮增量）共用本回放，撤回件不再进入任何一轮模型上下文（HTTP 端点侧同口径回放见
+     * {@code AgentSessionController}）。
+     *
+     * @param since 起始位点（与 {@code store.events(sessionId, since)} 同口径，只看 seq 大于该值的事件）
+     * @return 净存活附件（按登记顺序）＋扫描到的最大 seq（增量位点推进用）
+     */
+    private LiveAttachments replayLiveAttachments(long since) {
+        Map<String, FileRef> alive = new LinkedHashMap<>();
+        long scannedTo = since;
+        for (AgentEvent event : store.events(state.getSessionId(), since)) {
+            if (event.getSeq() > scannedTo) {
+                scannedTo = event.getSeq();
+            }
+            if (!(event.getPayload() instanceof Map)) {
+                continue;
+            }
+            FileRef file = FileRef.fromEventPayload((Map<?, ?>) event.getPayload());
+            if (file == null || file.fileId() == null) {
+                continue;
+            }
+            if (AgentEvent.FILE_ATTACHED.equals(event.getType())) {
+                alive.put(file.fileId(), file);
+            } else if (AgentEvent.FILE_REMOVED.equals(event.getType())) {
+                alive.remove(file.fileId());
+            }
+        }
+        return new LiveAttachments(new ArrayList<>(alive.values()), scannedTo);
+    }
+
+    /** 净存活附件回放结果：在场清单＋事件段最大 seq（增量位点用） */
+    private record LiveAttachments(List<FileRef> files, long scannedTo) {
+    }
+
+    /**
      * 本会话已上传附件清单（只读口，业务在 userPrompt/systemPrompt 拼入文件名与大小用）：
-     * 以事件流为正源——HTTP 上传（请求线程）与运行期追加（run 线程）都可见，无需额外状态。
+     * 以事件流为正源按净存活回放（{@link #replayLiveAttachments}）——HTTP 上传（请求线程）与
+     * 运行期追加（run 线程）都可见，撤回件不在场，无需额外状态。
      * 返回的引用 key 为 null（事件协议不携带存储键）；需要读内容时经
      * {@code AgentFileStore#get(sessionId, fileId)} 换回完整引用再 {@code read/presignedUrl}。
      */
     public List<FileRef> attachedFiles() {
-        List<FileRef> files = new ArrayList<>();
-        long scannedTo = attachmentScanSeq.get();
-        for (AgentEvent event : store.events(state.getSessionId(), 0)) {
-            if (event.getSeq() > scannedTo) {
-                scannedTo = event.getSeq();
-            }
-            if (!AgentEvent.FILE_ATTACHED.equals(event.getType()) || !(event.getPayload() instanceof Map)) {
-                continue;
-            }
-            FileRef file = FileRef.fromEventPayload((Map<?, ?>) event.getPayload());
-            if (file != null) {
-                files.add(file);
-            }
-        }
+        LiveAttachments replay = replayLiveAttachments(0);
         // 首轮清单扫描同时建立增量位点（后续逐轮注入从这里往后找）；业务中途再调用本口不移动位点，
         // 避免把"已上传但尚未注入"的附件跳过
         if (attachmentScanSeq.get() <= 0) {
-            attachmentScanSeq.set(scannedTo);
+            attachmentScanSeq.set(replay.scannedTo());
         }
-        return files;
+        return replay.files();
     }
 
     /**
      * 本轮新增附件说明（引擎每轮循环头调用，见 {@code AgentLoopListener#pendingUserText()}）：
-     * 取事件流增量段里尚未投递的 {@link AgentEvent#FILE_ATTACHED}，用
+     * 取事件流增量段里净存活的附件（{@link #replayLiveAttachments}——FILE_ATTACHED 登记、
+     * FILE_REMOVED 撤回，尚未投递的部分），用
      * {@link AttachmentContextAssembler} 生成与首轮同口径的说明文本（白名单文本原文/
      * 其余给 file_id 指令由 {@code read_attachment} 读取），
      * 并记账防重复——首轮已拼进提示词的附件由
@@ -350,15 +376,11 @@ public class AgentSessionContext {
         List<FileRef> pending = new ArrayList<>();
         long scannedTo = since;
         try {
-            for (AgentEvent event : store.events(state.getSessionId(), since)) {
-                if (event.getSeq() > scannedTo) {
-                    scannedTo = event.getSeq();
-                }
-                if (!AgentEvent.FILE_ATTACHED.equals(event.getType()) || !(event.getPayload() instanceof Map)) {
-                    continue;
-                }
-                FileRef file = FileRef.fromEventPayload((Map<?, ?>) event.getPayload());
-                if (file == null || file.fileId() == null || deliveredAttachmentIds.contains(file.fileId())) {
+            // 增量段同样按净存活回放：登记后、下一轮注入前被撤回的附件不再进入本轮上下文
+            LiveAttachments replay = replayLiveAttachments(since);
+            scannedTo = replay.scannedTo();
+            for (FileRef file : replay.files()) {
+                if (file.fileId() == null || deliveredAttachmentIds.contains(file.fileId())) {
                     continue;
                 }
                 pending.add(file);

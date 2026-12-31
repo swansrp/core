@@ -742,6 +742,22 @@ public class AgentSessionService {
     }
 
     /**
+     * 撤回会话附件（#161/#162 方案 A）：追加 {@link AgentEvent#FILE_REMOVED}——回放口径
+     * FILE_ATTACHED 登记、FILE_REMOVED 撤回，净存活集合决定名额（名额释放）与模型上下文
+     * （下一次 run 起不再注入）。写者口径与 {@link #attachFile} 相同（请求线程直追加，
+     * 用户低频动作）；终态会话同样放行（附件上下文以事件流为正源，「没有结束的概念」）。
+     *
+     * @return 事件 seq；&lt;=0 表示落库失败（撤回未生效，端点不得静默 200）
+     */
+    public long detachFile(String sessionId, String fileId, FileRef file) {
+        requireState(sessionId);
+        if (!StringUtils.hasText(fileId)) {
+            throw new ServiceException("附件标识不能为空");
+        }
+        return emitAndPublish(sessionId, AgentEvent.FILE_REMOVED, AgentEvent.fileRemovedPayload(fileId, file));
+    }
+
+    /**
      * 活跃会话列表（非终态，新→旧）：刷新/重连场景的数据源——本人发起、
      * agentKey 可选过滤；业务维度（如资产生成的业务 agentCode）经快照 subject 前端自行筛。
      * 枚举全量会话键再过滤（会话量小，管理端操作）
